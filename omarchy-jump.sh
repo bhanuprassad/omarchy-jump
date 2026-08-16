@@ -12,11 +12,17 @@
 # There is no undo. Back up first. Do not run this on a machine you
 # are not willing to wipe.
 #
+# The installer is a ONE-TIME next-boot only (grub-reboot / grub2-reboot).
+# The default GRUB entry is never changed. If the installer fails, you
+# power off, or you reboot without installing, the next boot is this OS.
+# Re-running the script is safe. Use --rollback to drop the menu entry.
+#
 # Usage:
 #   sudo ./omarchy-jump.sh
 #   sudo ./omarchy-jump.sh --iso /path/to/omarchy-4.0.0.iso
 #   sudo ./omarchy-jump.sh --url https://iso.omarchy.org/omarchy-4.0.0.iso
 #   sudo ./omarchy-jump.sh --no-reboot
+#   sudo ./omarchy-jump.sh --rollback  # cancel one-shot + remove GRUB entry
 #   sudo ./omarchy-jump.sh -y          # skip the final confirmation
 #                                     # (warnings still print)
 set -euo pipefail
@@ -29,6 +35,7 @@ ISO_URL="$DEFAULT_URL"
 ISO_PATH=""
 REBOOT=1
 ASSUME_YES=0
+DO_ROLLBACK=0
 
 # filled by detect_distro / detect_grub
 OS_NAME=""
@@ -40,7 +47,7 @@ GRUB_REBOOT=""
 GRUB_CFG=""
 
 usage() {
-  sed -n '2,20p' "$0" | sed 's/^# \?//'
+  sed -n '2,26p' "$0" | sed 's/^# \?//'
   exit "${1:-0}"
 }
 
@@ -80,17 +87,15 @@ while [[ $# -gt 0 ]]; do
     --iso=*)      ISO_PATH="${1#*=}"; shift ;;
     --url)        ISO_URL="${2:-}"; shift 2 ;;
     --url=*)      ISO_URL="${1#*=}"; shift ;;
-    --no-reboot)  REBOOT=0; shift ;;
-    -y|--yes)     ASSUME_YES=1; shift ;;
-    -h|--help)    usage 0 ;;
-    *)            die "unknown option: $1 (try --help)" ;;
+    --no-reboot)     REBOOT=0; shift ;;
+    --rollback)      DO_ROLLBACK=1; shift ;;
+    -y|--yes)        ASSUME_YES=1; shift ;;
+    -h|--help)       usage 0 ;;
+    *)               die "unknown option: $1 (try --help)" ;;
   esac
 done
 
 [[ ${EUID:-$(id -u)} -eq 0 ]] || die "run as root: sudo $0"
-print_destruction_warning
-command -v wget >/dev/null 2>&1 || command -v curl >/dev/null 2>&1 \
-  || die "need wget or curl to download the ISO"
 
 detect_distro() {
   if [[ -r /etc/os-release ]]; then
@@ -177,19 +182,75 @@ refresh_grub() {
   fi
 }
 
+grubenv_path() {
+  local f
+  for f in /boot/grub/grubenv /boot/grub2/grubenv \
+           /boot/efi/EFI/fedora/grubenv /boot/efi/EFI/redhat/grubenv; do
+    [[ -e "$f" ]] && { printf '%s\n' "$f"; return 0; }
+  done
+  if [[ "$OS_FAMILY" == fedora ]]; then
+    printf '%s\n' /boot/grub2/grubenv
+  else
+    printf '%s\n' /boot/grub/grubenv
+  fi
+}
+
+grub_editenv() {
+  if have grub2-editenv; then
+    grub2-editenv "$@"
+  elif have grub-editenv; then
+    grub-editenv "$@"
+  else
+    die "missing grub-editenv / grub2-editenv"
+  fi
+}
+
+# One-shot only: never change the saved/default entry.
+clear_oneshot() {
+  local env
+  env="$(grubenv_path)"
+  [[ -e "$env" ]] || return 0
+  grub_editenv "$env" unset next_entry 2>/dev/null || true
+}
+
+rollback_omarchy() {
+  log "rollback: cancel one-shot boot and remove the Omarchy GRUB entry"
+  clear_oneshot
+  if [[ -e "$GRUB_SCRIPT" ]]; then
+    rm -f "$GRUB_SCRIPT"
+    log "removed $GRUB_SCRIPT"
+    refresh_grub >/dev/null
+  else
+    log "no $GRUB_SCRIPT — nothing to remove"
+  fi
+  log "default OS is unchanged. Next boot is your previous system."
+  log "ISO files (if any) were left in place."
+}
+
 detect_distro
 detect_grub
 log "system  $OS_NAME ($OS_FAMILY)"
 log "grub    $GRUB_MKCONFIG -> $GRUB_CFG"
 
+if [[ "$DO_ROLLBACK" -eq 1 ]]; then
+  rollback_omarchy
+  exit 0
+fi
+
+print_destruction_warning
+command -v wget >/dev/null 2>&1 || command -v curl >/dev/null 2>&1 \
+  || die "need wget or curl to download the ISO"
+
 if [[ -d /ostree || -f /run/ostree-booted ]]; then
   log "warning: ostree/Silverblue-style system. Custom GRUB entries may not persist; a USB is safer."
 fi
 
+# --- real user / home (when invoked via sudo) ---
 REAL_USER="${SUDO_USER:-${USER:-root}}"
 REAL_HOME="$(getent passwd "$REAL_USER" | cut -d: -f6)"
 [[ -n "$REAL_HOME" && -d "$REAL_HOME" ]] || REAL_HOME="/root"
 
+# --- RAM ---
 mem_kib="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
 mem_gib="$(awk -v k="$mem_kib" 'BEGIN { printf "%.1f", k/1024/1024 }')"
 if (( mem_kib <= MIN_RAM_KIB )); then
@@ -200,6 +261,7 @@ if (( mem_kib < 8 * 1024 * 1024 )); then
   log "warning: ${mem_gib} GiB RAM is tight (live image is ~5.5 GiB). Close other apps."
 fi
 
+# --- firmware ---
 [[ -d /sys/firmware/efi ]] || die "UEFI firmware required (this looks like BIOS/legacy)"
 if command -v mokutil >/dev/null 2>&1; then
   sb="$(mokutil --sb-state 2>/dev/null || true)"
@@ -208,6 +270,7 @@ if command -v mokutil >/dev/null 2>&1; then
   fi
 fi
 
+# --- find or download ISO ---
 if [[ -z "$ISO_PATH" ]]; then
   shopt -s nullglob
   candidates=(
@@ -235,12 +298,14 @@ fi
 [[ -f "$ISO_PATH" ]] || die "ISO not found: $ISO_PATH"
 ISO_PATH="$(readlink -f "$ISO_PATH")"
 
+# --- filesystem GRUB will read the ISO from ---
 SRC_MP="$(df --output=target "$ISO_PATH" | tail -n1)"
 SRC_DEV="$(df --output=source "$ISO_PATH" | tail -n1)"
 SRC_FSTYPE="$(df --output=fstype "$ISO_PATH" | tail -n1)"
 SRC_UUID="$(blkid -s UUID -o value "$SRC_DEV" || true)"
 [[ -n "$SRC_UUID" ]] || die "could not get UUID for $SRC_DEV"
 
+# path of the ISO relative to that filesystem (what GRUB must use)
 if [[ "$SRC_MP" == "/" ]]; then
   GRUB_ISO="$ISO_PATH"
 else
@@ -262,6 +327,7 @@ if [[ "$SRC_DEV" == /dev/mapper/* || "$SRC_DEV" == /dev/dm-* ]]; then
   GRUB_LVM="    insmod lvm"
 fi
 
+# --- parse kernel / initrd / cmdline from the ISO ---
 mnt="$(mktemp -d /tmp/omarchy-iso.XXXXXX)"
 cleanup() { umount "$mnt" 2>/dev/null || true; rmdir "$mnt" 2>/dev/null || true; }
 trap cleanup EXIT
@@ -273,6 +339,7 @@ for candidate in "$mnt/boot/grub/grub.cfg" "$mnt/boot/grub/grub.conf"; do
 done
 [[ -n "$grub_cfg" ]] || die "no grub.cfg inside ISO (not a bootable Omarchy image?)"
 
+# first linux / initrd pair from the ISO menu
 kernel_rel="$(awk '/^[[:space:]]*linux[[:space:]]/ { print $2; exit }' "$grub_cfg")"
 initrd_rel="$(awk '/^[[:space:]]*initrd[[:space:]]/ { print $2; exit }' "$grub_cfg")"
 kargs="$(awk '/^[[:space:]]*linux[[:space:]]/ {
@@ -286,6 +353,7 @@ umount "$mnt"
 trap - EXIT
 rmdir "$mnt"
 
+# --- write GRUB snippet ---
 log "ISO     $ISO_PATH"
 log "GRUB    $GRUB_ISO on UUID=$SRC_UUID ($SRC_FSTYPE $SRC_DEV)"
 log "kernel  $kernel_rel"
@@ -313,12 +381,14 @@ chmod +x "$GRUB_SCRIPT"
 log "updating GRUB"
 refresh_grub >/dev/null
 if ! grep -q "menuentry \"$MENU_TITLE\"" "$GRUB_CFG" 2>/dev/null; then
+  # Fedora BLS sometimes writes the real menu to a different file; search both.
   if ! grep -Rqs "menuentry \"$MENU_TITLE\"" /boot/grub /boot/grub2 /boot/efi/EFI 2>/dev/null; then
     die "GRUB config was generated but '$MENU_TITLE' is missing"
   fi
 fi
 
 print_destruction_warning
+log "one-shot boot: default OS is unchanged. A failed/aborted installer reboot returns here."
 log "disks on this machine (a full-disk install can wipe any of these):"
 lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,LABEL 2>/dev/null || lsblk
 echo
@@ -327,27 +397,38 @@ if [[ "$REBOOT" -eq 0 ]]; then
   warn "installer is staged, but nothing has been erased yet."
   log "skipping reboot (--no-reboot). When ready:"
   echo "  sudo $GRUB_REBOOT \"$MENU_TITLE\" && sudo reboot"
+  echo "To cancel and drop the GRUB entry:"
+  echo "  sudo $0 --rollback"
   exit 0
 fi
 
 if [[ "$ASSUME_YES" -eq 1 ]]; then
-  warn "--yes given: rebooting into the installer without a prompt."
+  warn "--yes given: one-shot reboot into the installer without a prompt."
   warn "confirming the installer disk will still erase that drive."
 else
   cat <<EOF
-Type ERASE to reboot into the installer.
-Anything else aborts. This OS stays intact until you confirm a disk
+This is a ONE-TIME boot. If the installer fails or you reboot without
+installing, the next boot is your current OS automatically.
+
+Type ERASE to reboot into the installer once.
+Anything else aborts. Nothing is erased until you confirm a disk
 inside the Omarchy installer.
+
+To undo this later from the current OS:
+  sudo $0 --rollback
 
 EOF
   read -r -p "Type ERASE to continue: " ans
   [[ "$ans" == ERASE ]] || {
-    log "aborted. Nothing was erased. ISO and GRUB entry are in place. Run:"
+    log "aborted. Nothing was erased. ISO and GRUB entry are in place."
     echo "  sudo $GRUB_REBOOT \"$MENU_TITLE\" && sudo reboot"
+    echo "  sudo $0 --rollback"
     exit 0
   }
 fi
 
+# next_entry only — does not change the saved default
 "$GRUB_REBOOT" "$MENU_TITLE"
+log "next boot is the installer once; after that, default OS again"
 log "rebooting"
 reboot
