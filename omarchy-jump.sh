@@ -6,12 +6,19 @@
 # Without that, installing onto the same disk the ISO lives on fails
 # with: umount -R /run/archiso
 #
+# DESTRUCTIVE. This only boots the installer, but Omarchy's default
+# full-disk option permanently erases the selected drive — this OS,
+# all files, dual-boot partitions, and the recovery of this script.
+# There is no undo. Back up first. Do not run this on a machine you
+# are not willing to wipe.
+#
 # Usage:
 #   sudo ./omarchy-jump.sh
 #   sudo ./omarchy-jump.sh --iso /path/to/omarchy-4.0.0.iso
 #   sudo ./omarchy-jump.sh --url https://iso.omarchy.org/omarchy-4.0.0.iso
 #   sudo ./omarchy-jump.sh --no-reboot
 #   sudo ./omarchy-jump.sh -y          # skip the final confirmation
+#                                     # (warnings still print)
 set -euo pipefail
 
 MIN_RAM_KIB=$((6 * 1024 * 1024))   # 6 GiB
@@ -33,12 +40,37 @@ GRUB_REBOOT=""
 GRUB_CFG=""
 
 usage() {
-  sed -n '2,14p' "$0" | sed 's/^# \?//'
+  sed -n '2,20p' "$0" | sed 's/^# \?//'
   exit "${1:-0}"
 }
 
 log()  { printf '==> %s\n' "$*"; }
+warn() { printf 'WARNING: %s\n' "$*" >&2; }
 die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+print_destruction_warning() {
+  cat <<'EOF' >&2
+
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+  DESTRUCTIVE ACTION
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+
+  This script reboots into the Omarchy installer.
+
+  Omarchy's default "full disk" install WILL ERASE the drive
+  you select: the current OS, all user files, and all partitions.
+  That cannot be undone.
+
+  Dual-boot only works if you already have free unallocated
+  space. This script does not shrink or preserve your OS.
+
+  Back up anything you care about before continuing.
+  Disable Secure Boot and TPM in firmware first.
+
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+
+EOF
+}
 need() { command -v "$1" >/dev/null 2>&1 || die "missing command: $1"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -56,6 +88,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ ${EUID:-$(id -u)} -eq 0 ]] || die "run as root: sudo $0"
+print_destruction_warning
 command -v wget >/dev/null 2>&1 || command -v curl >/dev/null 2>&1 \
   || die "need wget or curl to download the ISO"
 
@@ -285,29 +318,31 @@ if ! grep -q "menuentry \"$MENU_TITLE\"" "$GRUB_CFG" 2>/dev/null; then
   fi
 fi
 
-cat <<EOF
-
-This will reboot into the Omarchy installer (one time only).
-Afterwards GRUB goes back to your current OS if you do not install.
-
-  Omarchy full-disk install WIPES the selected drive.
-  There is no undo. Back up first.
-
-  Turn off Secure Boot and TPM in firmware if you have not already.
-  Do not use a Bluetooth keyboard for the disk password.
-
-EOF
+print_destruction_warning
+log "disks on this machine (a full-disk install can wipe any of these):"
+lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,LABEL 2>/dev/null || lsblk
+echo
 
 if [[ "$REBOOT" -eq 0 ]]; then
+  warn "installer is staged, but nothing has been erased yet."
   log "skipping reboot (--no-reboot). When ready:"
   echo "  sudo $GRUB_REBOOT \"$MENU_TITLE\" && sudo reboot"
   exit 0
 fi
 
-if [[ "$ASSUME_YES" -eq 0 ]]; then
-  read -r -p "Reboot into the Omarchy installer now? [y/N] " ans
-  [[ "$ans" == [yY] || "$ans" == [yY][eE][sS] ]] || {
-    log "aborted. ISO and GRUB entry are in place. Run:"
+if [[ "$ASSUME_YES" -eq 1 ]]; then
+  warn "--yes given: rebooting into the installer without a prompt."
+  warn "confirming the installer disk will still erase that drive."
+else
+  cat <<EOF
+Type ERASE to reboot into the installer.
+Anything else aborts. This OS stays intact until you confirm a disk
+inside the Omarchy installer.
+
+EOF
+  read -r -p "Type ERASE to continue: " ans
+  [[ "$ans" == ERASE ]] || {
+    log "aborted. Nothing was erased. ISO and GRUB entry are in place. Run:"
     echo "  sudo $GRUB_REBOOT \"$MENU_TITLE\" && sudo reboot"
     exit 0
   }
