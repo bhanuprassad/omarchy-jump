@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # omarchy-jump.sh
-# Boot the Omarchy installer from a running Ubuntu system (no USB).
+# Boot the Omarchy installer from a running Linux system (no USB).
+# Works on Ubuntu, Debian, and Fedora-family (Fedora, RHEL, Rocky, Alma).
 # Requires >6 GiB RAM so the live image can copy to RAM (copytoram=y).
 # Without that, installing onto the same disk the ISO lives on fails
 # with: umount -R /run/archiso
@@ -10,10 +11,10 @@
 #   sudo ./omarchy-jump.sh --iso /path/to/omarchy-4.0.0.iso
 #   sudo ./omarchy-jump.sh --url https://iso.omarchy.org/omarchy-4.0.0.iso
 #   sudo ./omarchy-jump.sh --no-reboot
-#   sudo ./omarchy-jump.sh -y
+#   sudo ./omarchy-jump.sh -y          # skip the final confirmation
 set -euo pipefail
 
-MIN_RAM_KIB=$((6 * 1024 * 1024))
+MIN_RAM_KIB=$((6 * 1024 * 1024))   # 6 GiB
 DEFAULT_URL="https://iso.omarchy.org/omarchy-4.0.0.iso"
 GRUB_SCRIPT="/etc/grub.d/40_omarchy"
 MENU_TITLE="Omarchy installer"
@@ -22,14 +23,24 @@ ISO_PATH=""
 REBOOT=1
 ASSUME_YES=0
 
+# filled by detect_distro / detect_grub
+OS_NAME=""
+OS_ID=""
+OS_LIKE=""
+OS_FAMILY=""          # debian | fedora
+GRUB_MKCONFIG=""
+GRUB_REBOOT=""
+GRUB_CFG=""
+
 usage() {
-  sed -n '2,13p' "$0" | sed 's/^# \?//'
+  sed -n '2,14p' "$0" | sed 's/^# \?//'
   exit "${1:-0}"
 }
 
 log()  { printf '==> %s\n' "$*"; }
 die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "missing command: $1"; }
+have() { command -v "$1" >/dev/null 2>&1; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -45,10 +56,102 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ ${EUID:-$(id -u)} -eq 0 ]] || die "run as root: sudo $0"
-need grub-reboot
-need update-grub
 command -v wget >/dev/null 2>&1 || command -v curl >/dev/null 2>&1 \
   || die "need wget or curl to download the ISO"
+
+detect_distro() {
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    OS_NAME="${PRETTY_NAME:-${NAME:-unknown}}"
+    OS_ID="${ID:-}"
+    OS_LIKE="${ID_LIKE:-}"
+  else
+    OS_NAME="unknown"
+    OS_ID=""
+    OS_LIKE=""
+  fi
+
+  local blob=" $OS_ID $OS_LIKE "
+  if [[ "$blob" == *" debian "* || "$blob" == *" ubuntu "* ]]; then
+    OS_FAMILY=debian
+  elif [[ "$blob" == *" fedora "* || "$blob" == *" rhel "* || "$blob" == *" centos "* ]]; then
+    OS_FAMILY=fedora
+  else
+    case "$OS_ID" in
+      debian|ubuntu|linuxmint|pop|elementary|raspbian|zorin|kali|mx|devuan)
+        OS_FAMILY=debian ;;
+      fedora|rhel|centos|rocky|almalinux|ol|nobara|bazzite|amzn)
+        OS_FAMILY=fedora ;;
+      *)
+        OS_FAMILY="" ;;
+    esac
+  fi
+}
+
+# Prefer the native GRUB tools for the family; fall back to whatever exists.
+detect_grub() {
+  local dest=""
+
+  if [[ "$OS_FAMILY" == fedora ]] || have grub2-mkconfig; then
+    OS_FAMILY="${OS_FAMILY:-fedora}"
+    have grub2-mkconfig || die "Fedora-family system but grub2-mkconfig is missing (install grub2-tools)"
+    have grub2-reboot   || die "Fedora-family system but grub2-reboot is missing (install grub2-tools)"
+    GRUB_MKCONFIG=grub2-mkconfig
+    GRUB_REBOOT=grub2-reboot
+    if [[ -L /etc/grub2-efi.cfg ]]; then
+      dest="$(readlink -f /etc/grub2-efi.cfg)"
+    elif [[ -L /etc/grub2.cfg ]]; then
+      dest="$(readlink -f /etc/grub2.cfg)"
+    elif [[ -f /boot/grub2/grub.cfg ]]; then
+      dest=/boot/grub2/grub.cfg
+    elif [[ -f /boot/efi/EFI/fedora/grub.cfg ]]; then
+      dest=/boot/efi/EFI/fedora/grub.cfg
+    elif [[ -f /boot/efi/EFI/redhat/grub.cfg ]]; then
+      dest=/boot/efi/EFI/redhat/grub.cfg
+    elif [[ -f /boot/efi/EFI/centos/grub.cfg ]]; then
+      dest=/boot/efi/EFI/centos/grub.cfg
+    else
+      dest=/boot/grub2/grub.cfg
+    fi
+  elif have update-grub || have grub-mkconfig; then
+    OS_FAMILY="${OS_FAMILY:-debian}"
+    if have update-grub; then
+      GRUB_MKCONFIG=update-grub
+    else
+      GRUB_MKCONFIG=grub-mkconfig
+    fi
+    have grub-reboot || die "Debian-family system but grub-reboot is missing (install grub-common)"
+    GRUB_REBOOT=grub-reboot
+    dest=/boot/grub/grub.cfg
+  else
+    die "unsupported bootloader setup.
+Need GRUB on Ubuntu/Debian (update-grub, grub-reboot)
+or Fedora/RHEL (grub2-mkconfig, grub2-reboot).
+This looks like: ${OS_NAME:-unknown}"
+  fi
+
+  GRUB_CFG="$dest"
+  [[ -d /etc/grub.d ]] || die "missing /etc/grub.d — is GRUB installed?"
+}
+
+refresh_grub() {
+  if [[ "$GRUB_MKCONFIG" == update-grub ]]; then
+    update-grub
+  else
+    mkdir -p "$(dirname "$GRUB_CFG")"
+    "$GRUB_MKCONFIG" -o "$GRUB_CFG"
+  fi
+}
+
+detect_distro
+detect_grub
+log "system  $OS_NAME ($OS_FAMILY)"
+log "grub    $GRUB_MKCONFIG -> $GRUB_CFG"
+
+if [[ -d /ostree || -f /run/ostree-booted ]]; then
+  log "warning: ostree/Silverblue-style system. Custom GRUB entries may not persist; a USB is safer."
+fi
 
 REAL_USER="${SUDO_USER:-${USER:-root}}"
 REAL_HOME="$(getent passwd "$REAL_USER" | cut -d: -f6)"
@@ -121,6 +224,11 @@ case "$SRC_FSTYPE" in
   *)              GRUB_FS_MOD="$SRC_FSTYPE" ;;
 esac
 
+GRUB_LVM=""
+if [[ "$SRC_DEV" == /dev/mapper/* || "$SRC_DEV" == /dev/dm-* ]]; then
+  GRUB_LVM="    insmod lvm"
+fi
+
 mnt="$(mktemp -d /tmp/omarchy-iso.XXXXXX)"
 cleanup() { umount "$mnt" 2>/dev/null || true; rmdir "$mnt" 2>/dev/null || true; }
 trap cleanup EXIT
@@ -146,7 +254,7 @@ trap - EXIT
 rmdir "$mnt"
 
 log "ISO     $ISO_PATH"
-log "GRUB    $GRUB_ISO on UUID=$SRC_UUID ($SRC_FSTYPE)"
+log "GRUB    $GRUB_ISO on UUID=$SRC_UUID ($SRC_FSTYPE $SRC_DEV)"
 log "kernel  $kernel_rel"
 log "initrd  $initrd_rel"
 log "RAM     ${mem_gib} GiB (copytoram=y)"
@@ -158,6 +266,7 @@ menuentry "$MENU_TITLE" {
     insmod part_gpt
     insmod part_msdos
     insmod $GRUB_FS_MOD
+$GRUB_LVM
     insmod loopback
     insmod iso9660
     set isofile="$GRUB_ISO"
@@ -169,9 +278,12 @@ EOF
 chmod +x "$GRUB_SCRIPT"
 
 log "updating GRUB"
-update-grub >/dev/null
-grep -q "menuentry \"$MENU_TITLE\"" /boot/grub/grub.cfg \
-  || die "GRUB config was generated but '$MENU_TITLE' is missing"
+refresh_grub >/dev/null
+if ! grep -q "menuentry \"$MENU_TITLE\"" "$GRUB_CFG" 2>/dev/null; then
+  if ! grep -Rqs "menuentry \"$MENU_TITLE\"" /boot/grub /boot/grub2 /boot/efi/EFI 2>/dev/null; then
+    die "GRUB config was generated but '$MENU_TITLE' is missing"
+  fi
+fi
 
 cat <<EOF
 
@@ -188,7 +300,7 @@ EOF
 
 if [[ "$REBOOT" -eq 0 ]]; then
   log "skipping reboot (--no-reboot). When ready:"
-  echo "  sudo grub-reboot \"$MENU_TITLE\" && sudo reboot"
+  echo "  sudo $GRUB_REBOOT \"$MENU_TITLE\" && sudo reboot"
   exit 0
 fi
 
@@ -196,11 +308,11 @@ if [[ "$ASSUME_YES" -eq 0 ]]; then
   read -r -p "Reboot into the Omarchy installer now? [y/N] " ans
   [[ "$ans" == [yY] || "$ans" == [yY][eE][sS] ]] || {
     log "aborted. ISO and GRUB entry are in place. Run:"
-    echo "  sudo grub-reboot \"$MENU_TITLE\" && sudo reboot"
+    echo "  sudo $GRUB_REBOOT \"$MENU_TITLE\" && sudo reboot"
     exit 0
   }
 fi
 
-grub-reboot "$MENU_TITLE"
+"$GRUB_REBOOT" "$MENU_TITLE"
 log "rebooting"
 reboot
