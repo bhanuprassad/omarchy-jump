@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# omarchy-jump.sh
+# Boot the Omarchy installer from a running Ubuntu system (no USB).
+# Requires >6 GiB RAM so the live image can copy to RAM (copytoram=y).
+# Without that, installing onto the same disk the ISO lives on fails
+# with: umount -R /run/archiso
+#
+# Usage:
+#   sudo ./omarchy-jump.sh
+#   sudo ./omarchy-jump.sh --iso /path/to/omarchy-4.0.0.iso
+#   sudo ./omarchy-jump.sh --url https://iso.omarchy.org/omarchy-4.0.0.iso
+#   sudo ./omarchy-jump.sh --no-reboot
+#   sudo ./omarchy-jump.sh -y
+set -euo pipefail
+
+MIN_RAM_KIB=$((6 * 1024 * 1024))
+DEFAULT_URL="https://iso.omarchy.org/omarchy-4.0.0.iso"
+GRUB_SCRIPT="/etc/grub.d/40_omarchy"
+MENU_TITLE="Omarchy installer"
+ISO_URL="$DEFAULT_URL"
+ISO_PATH=""
+REBOOT=1
+ASSUME_YES=0
+
+usage() {
+  sed -n '2,13p' "$0" | sed 's/^# \?//'
+  exit "${1:-0}"
+}
+
+log()  { printf '==> %s\n' "$*"; }
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "missing command: $1"; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --iso)        ISO_PATH="${2:-}"; shift 2 ;;
+    --iso=*)      ISO_PATH="${1#*=}"; shift ;;
+    --url)        ISO_URL="${2:-}"; shift 2 ;;
+    --url=*)      ISO_URL="${1#*=}"; shift ;;
+    --no-reboot)  REBOOT=0; shift ;;
+    -y|--yes)     ASSUME_YES=1; shift ;;
+    -h|--help)    usage 0 ;;
+    *)            die "unknown option: $1 (try --help)" ;;
+  esac
+done
+
+[[ ${EUID:-$(id -u)} -eq 0 ]] || die "run as root: sudo $0"
+need grub-reboot
+need update-grub
+command -v wget >/dev/null 2>&1 || command -v curl >/dev/null 2>&1 \
+  || die "need wget or curl to download the ISO"
+
+REAL_USER="${SUDO_USER:-${USER:-root}}"
+REAL_HOME="$(getent passwd "$REAL_USER" | cut -d: -f6)"
+[[ -n "$REAL_HOME" && -d "$REAL_HOME" ]] || REAL_HOME="/root"
+
+mem_kib="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+mem_gib="$(awk -v k="$mem_kib" 'BEGIN { printf "%.1f", k/1024/1024 }')"
+if (( mem_kib <= MIN_RAM_KIB )); then
+  die "need more than 6 GiB RAM for copytoram (this machine has ${mem_gib} GiB).
+Use a USB stick instead: flash the ISO with caligula, BalenaEtcher, or dd."
+fi
+if (( mem_kib < 8 * 1024 * 1024 )); then
+  log "warning: ${mem_gib} GiB RAM is tight (live image is ~5.5 GiB). Close other apps."
+fi
+
+[[ -d /sys/firmware/efi ]] || die "UEFI firmware required (this looks like BIOS/legacy)"
+if command -v mokutil >/dev/null 2>&1; then
+  sb="$(mokutil --sb-state 2>/dev/null || true)"
+  if grep -qi 'enabled' <<<"$sb"; then
+    log "warning: Secure Boot is enabled. Omarchy needs it (and TPM) off in firmware."
+  fi
+fi
+
+if [[ -z "$ISO_PATH" ]]; then
+  shopt -s nullglob
+  candidates=(
+    "$REAL_HOME/Downloads"/omarchy-*.iso
+    "$REAL_HOME/Downloads"/omarchy.iso
+    /var/tmp/omarchy.iso
+  )
+  shopt -u nullglob
+  if [[ ${#candidates[@]} -gt 0 && -f "${candidates[-1]}" ]]; then
+    ISO_PATH="${candidates[-1]}"
+    log "using existing ISO: $ISO_PATH"
+  else
+    ISO_PATH="$REAL_HOME/Downloads/omarchy.iso"
+    mkdir -p "$(dirname "$ISO_PATH")"
+    log "downloading $ISO_URL -> $ISO_PATH"
+    if command -v wget >/dev/null 2>&1; then
+      wget -c -O "$ISO_PATH" "$ISO_URL"
+    else
+      curl -fL --retry 3 -C - -o "$ISO_PATH" "$ISO_URL"
+    fi
+    chown "$REAL_USER":"$REAL_USER" "$ISO_PATH" 2>/dev/null || true
+  fi
+fi
+
+[[ -f "$ISO_PATH" ]] || die "ISO not found: $ISO_PATH"
+ISO_PATH="$(readlink -f "$ISO_PATH")"
+
+SRC_MP="$(df --output=target "$ISO_PATH" | tail -n1)"
+SRC_DEV="$(df --output=source "$ISO_PATH" | tail -n1)"
+SRC_FSTYPE="$(df --output=fstype "$ISO_PATH" | tail -n1)"
+SRC_UUID="$(blkid -s UUID -o value "$SRC_DEV" || true)"
+[[ -n "$SRC_UUID" ]] || die "could not get UUID for $SRC_DEV"
+
+if [[ "$SRC_MP" == "/" ]]; then
+  GRUB_ISO="$ISO_PATH"
+else
+  GRUB_ISO="${ISO_PATH#"$SRC_MP"}"
+fi
+[[ "$GRUB_ISO" == /* ]] || GRUB_ISO="/$GRUB_ISO"
+
+case "$SRC_FSTYPE" in
+  ext2|ext3|ext4) GRUB_FS_MOD="ext2" ;;
+  xfs)            GRUB_FS_MOD="xfs" ;;
+  btrfs)          GRUB_FS_MOD="btrfs" ;;
+  vfat|fat|msdos) GRUB_FS_MOD="fat" ;;
+  ntfs)           GRUB_FS_MOD="ntfs" ;;
+  *)              GRUB_FS_MOD="$SRC_FSTYPE" ;;
+esac
+
+mnt="$(mktemp -d /tmp/omarchy-iso.XXXXXX)"
+cleanup() { umount "$mnt" 2>/dev/null || true; rmdir "$mnt" 2>/dev/null || true; }
+trap cleanup EXIT
+mount -o loop,ro "$ISO_PATH" "$mnt"
+
+grub_cfg=""
+for candidate in "$mnt/boot/grub/grub.cfg" "$mnt/boot/grub/grub.conf"; do
+  [[ -f "$candidate" ]] && grub_cfg="$candidate" && break
+done
+[[ -n "$grub_cfg" ]] || die "no grub.cfg inside ISO (not a bootable Omarchy image?)"
+
+kernel_rel="$(awk '/^[[:space:]]*linux[[:space:]]/ { print $2; exit }' "$grub_cfg")"
+initrd_rel="$(awk '/^[[:space:]]*initrd[[:space:]]/ { print $2; exit }' "$grub_cfg")"
+kargs="$(awk '/^[[:space:]]*linux[[:space:]]/ {
+  $1=""; $2=""; sub(/^[[:space:]]+/, ""); print; exit
+}' "$grub_cfg")"
+
+[[ -n "$kernel_rel" && -n "$initrd_rel" ]] || die "could not parse kernel/initrd from ISO grub.cfg"
+[[ -f "$mnt/$kernel_rel" ]] || die "ISO missing kernel: $kernel_rel"
+[[ -f "$mnt/$initrd_rel" ]] || die "ISO missing initrd: $initrd_rel"
+umount "$mnt"
+trap - EXIT
+rmdir "$mnt"
+
+log "ISO     $ISO_PATH"
+log "GRUB    $GRUB_ISO on UUID=$SRC_UUID ($SRC_FSTYPE)"
+log "kernel  $kernel_rel"
+log "initrd  $initrd_rel"
+log "RAM     ${mem_gib} GiB (copytoram=y)"
+
+cat > "$GRUB_SCRIPT" <<EOF
+#!/bin/sh
+exec tail -n +3 \$0
+menuentry "$MENU_TITLE" {
+    insmod part_gpt
+    insmod part_msdos
+    insmod $GRUB_FS_MOD
+    insmod loopback
+    insmod iso9660
+    set isofile="$GRUB_ISO"
+    loopback loop \$isofile
+    linux (loop)$kernel_rel img_dev=/dev/disk/by-uuid/$SRC_UUID img_loop=\$isofile earlymodules=loop copytoram=y $kargs
+    initrd (loop)$initrd_rel
+}
+EOF
+chmod +x "$GRUB_SCRIPT"
+
+log "updating GRUB"
+update-grub >/dev/null
+grep -q "menuentry \"$MENU_TITLE\"" /boot/grub/grub.cfg \
+  || die "GRUB config was generated but '$MENU_TITLE' is missing"
+
+cat <<EOF
+
+This will reboot into the Omarchy installer (one time only).
+Afterwards GRUB goes back to your current OS if you do not install.
+
+  Omarchy full-disk install WIPES the selected drive.
+  There is no undo. Back up first.
+
+  Turn off Secure Boot and TPM in firmware if you have not already.
+  Do not use a Bluetooth keyboard for the disk password.
+
+EOF
+
+if [[ "$REBOOT" -eq 0 ]]; then
+  log "skipping reboot (--no-reboot). When ready:"
+  echo "  sudo grub-reboot \"$MENU_TITLE\" && sudo reboot"
+  exit 0
+fi
+
+if [[ "$ASSUME_YES" -eq 0 ]]; then
+  read -r -p "Reboot into the Omarchy installer now? [y/N] " ans
+  [[ "$ans" == [yY] || "$ans" == [yY][eE][sS] ]] || {
+    log "aborted. ISO and GRUB entry are in place. Run:"
+    echo "  sudo grub-reboot \"$MENU_TITLE\" && sudo reboot"
+    exit 0
+  }
+fi
+
+grub-reboot "$MENU_TITLE"
+log "rebooting"
+reboot
