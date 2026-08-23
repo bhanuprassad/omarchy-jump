@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016,SC2034
+# shellcheck disable=SC1091,SC2016,SC2034
 
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
-# shellcheck source=../omarchy-jump.sh
 source "$repo_root/omarchy-jump.sh"
 
 pass_count=0
