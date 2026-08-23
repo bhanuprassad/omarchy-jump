@@ -35,6 +35,10 @@ matrix as described in [TESTING.md](TESTING.md); each current run writes a
 private `matrix.tsv`, per-row `result.env`, and complete serial log.
 The sanitized clean-commit snapshot is recorded in
 [the 2026-08-22 evidence report](evidence/2026-08-22-qemu.md).
+A separate disposable-disk run of the official ISO repository's pinned
+interactive harness completed installation and booted the installed system on
+2026-08-23; see the
+[full-install evidence report](evidence/2026-08-23-full-install.md).
 
 ## What these results do not prove
 
@@ -43,7 +47,14 @@ ephemeral test key accepted only by a disposable copy of the launcher. It
 isolates the one-shot GRUB state machine and return/rollback behavior. The
 separate official row proves that unchanged Omarchy 4.0.0 reaches its greeter,
 releases the staged host filesystem, and returns without installation. It does
-not prove that a full Omarchy installation succeeds.
+not by itself prove that a full Omarchy installation succeeds.
+
+The separate full-install gate proves that the same exact signed ISO completes
+the official repository's interactive install-only acceptance path on a fresh
+40 GiB virtual disk and boots the installed Omarchy system. It boots the ISO
+directly through the upstream harness, not through this launcher's GRUB entry.
+Together the two tests are compositional evidence; they are not one continuous
+launcher-to-install run in the same VM.
 
 Therefore:
 
@@ -53,8 +64,8 @@ Therefore:
   supported no-USB layouts.
 - Arch, openSUSE, Pop!_OS, encrypted/LVM/RAID variants, and other releases have
   no positive row yet.
-- A disposable full installation and boot of the installed target remains a
-  separate pending acceptance gate.
+- The full-install result does not expand the exact host-layout support matrix
+  or constitute a complete installed-package-manifest acceptance run.
 
 ## Explicitly rejected today
 

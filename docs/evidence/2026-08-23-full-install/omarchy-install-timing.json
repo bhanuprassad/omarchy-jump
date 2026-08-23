@@ -1,0 +1,83 @@
+{
+  "started_at": 1787460096.5342917,
+  "target": "/mnt",
+  "total_phases": 14,
+  "current_index": 13,
+  "current_phase": "Installation complete",
+  "phases": [
+    {
+      "name": "Preparing live environment",
+      "status": "ok",
+      "elapsed": 0.1240382194519043
+    },
+    {
+      "name": "Preparing install target",
+      "status": "ok",
+      "elapsed": 7.62939453125e-06
+    },
+    {
+      "name": "Installing Arch + Omarchy",
+      "status": "ok",
+      "elapsed": 59.57414126396179
+    },
+    {
+      "name": "Configuring hibernation",
+      "status": "ok",
+      "elapsed": 0.21384978294372559
+    },
+    {
+      "name": "Configuring system",
+      "status": "ok",
+      "elapsed": 2.2459683418273926
+    },
+    {
+      "name": "Staging provisioning",
+      "status": "ok",
+      "elapsed": 0.20137834548950195
+    },
+    {
+      "name": "Finalizing Limine boot",
+      "status": "ok",
+      "elapsed": 6.710531949996948
+    },
+    {
+      "name": "Finalizing user",
+      "status": "ok",
+      "elapsed": 2.10569167137146
+    },
+    {
+      "name": "Configuring login",
+      "status": "ok",
+      "elapsed": 0.06332802772521973
+    },
+    {
+      "name": "Configuring SSH access",
+      "status": "ok",
+      "elapsed": 1.9073486328125e-06
+    },
+    {
+      "name": "Configuring Tailscale",
+      "status": "ok",
+      "elapsed": 1.1920928955078125e-06
+    },
+    {
+      "name": "Configuring DNS resolver",
+      "status": "ok",
+      "elapsed": 0.00015401840209960938
+    },
+    {
+      "name": "Validating boot setup",
+      "status": "ok",
+      "elapsed": 0.18779826164245605
+    },
+    {
+      "name": "Creating factory snapshot",
+      "status": "ok",
+      "elapsed": 0.0961463451385498
+    }
+  ],
+  "phase_started_at": 1787460167.9639132,
+  "finished_at": 1787460168.060284,
+  "installed_packages": 938,
+  "expected_packages": 939
+}

@@ -38,7 +38,7 @@ with `omacom-io/omarchy-iso`; do not place host-side boot orchestration under
   are published with hashes and exact cloud-image sources.
 - [x] The unchanged current official ISO and detached official signature pass
   a real one-shot live-environment boot and return to the host exactly once.
-- [ ] A disposable full-install test uses a newly created target disk and the
+- [x] A disposable full-install test uses a newly created target disk and the
   official ISO acceptance path; the installed Omarchy system boots.
 - [x] A security review finds no signature bypass, GRUB injection, wrong-disk,
   unrelated-one-shot, persistence, signal-cleanup, or artifact-race issue.
@@ -51,10 +51,14 @@ Expected safe rejections count as passing their row but do not create a support
 claim. A synthetic signed fixture proves the launcher's state machine, not the
 official ISO or installer.
 
-The checked results above are bound to commit
+The launcher-matrix results above are bound to commit
 `e09fbb6bf54fb2329002ab5ec0173b7dceda7d17` in the
-[sanitized QEMU evidence report](evidence/2026-08-22-qemu.md). The proposal
-remains blocked on the unchecked full-install and tagged-release gates.
+[sanitized QEMU evidence report](evidence/2026-08-22-qemu.md). The separate
+official full-install result is bound to clean commit
+`195599d80281c37cc942c2dbebb44a6ed0292205` in the
+[full-install evidence report](evidence/2026-08-23-full-install.md). Those two
+tests are compositional rather than one continuous VM run. The proposal
+remains blocked on the unchecked tagged-release gate.
 
 ## Suggested discussion draft
 

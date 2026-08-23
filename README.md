@@ -153,8 +153,9 @@ Omarchy has an upstream plan for a Microsoft-signed shim, signed bootloader, and
 
 Support claims are based on exact QEMU guests and storage layouts, not distro-family labels. See [docs/SUPPORT.md](docs/SUPPORT.md) for the current matrix and rejected configurations. See [docs/TESTING.md](docs/TESTING.md) for reproduction commands and evidence requirements.
 
-The latest sanitized release-candidate results are in
-[docs/evidence/2026-08-22-qemu.md](docs/evidence/2026-08-22-qemu.md).
+The latest sanitized release-candidate results are in the
+[launcher QEMU matrix](docs/evidence/2026-08-22-qemu.md) and the separate
+[official full-install result](docs/evidence/2026-08-23-full-install.md).
 
 ## How it works
 
@@ -172,11 +173,12 @@ See [docs/DESIGN.md](docs/DESIGN.md) for trust boundaries, transaction ordering,
 
 The official project directs feature proposals to [Omarchy Suggestions](https://github.com/basecamp/omarchy/discussions/categories/suggestions). The intended proposal is a community-maintained, USB-less launcher for the official ISO, followed—if maintainers want it—by a small documentation link under Omarchy's existing “Omarchy on…” page. The launcher does not belong in `basecamp/omarchy/install/`, which contains target-side installation steps; ISO orchestration lives in [`omacom-io/omarchy-iso`](https://github.com/omacom-io/omarchy-iso).
 
-No upstream acceptance is claimed. The clean local QEMU matrix and a live boot
-of the unchanged current official ISO have passed. A disposable full install,
-tagged release, and the remaining checklist still gate posting the proposal.
-See [docs/UPSTREAM.md](docs/UPSTREAM.md) for the verified contribution route,
-release checklist, and discussion draft.
+No upstream acceptance is claimed. The clean local QEMU matrix, a one-shot
+live boot of the unchanged current official ISO, and a separate disposable
+full install using the official repository's acceptance harness have passed.
+A tagged release still gates posting the proposal. See
+[docs/UPSTREAM.md](docs/UPSTREAM.md) for the verified contribution route,
+release checklist, test-composition limitation, and discussion draft.
 
 ## License
 
