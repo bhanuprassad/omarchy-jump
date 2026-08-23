@@ -171,15 +171,15 @@ See [docs/DESIGN.md](docs/DESIGN.md) for trust boundaries, transaction ordering,
 
 ## Upstream status
 
-The official project directs feature proposals to [Omarchy Suggestions](https://github.com/basecamp/omarchy/discussions/categories/suggestions). The intended proposal is a community-maintained, USB-less launcher for the official ISO, followed—if maintainers want it—by a small documentation link under Omarchy's existing “Omarchy on…” page. The launcher does not belong in `basecamp/omarchy/install/`, which contains target-side installation steps; ISO orchestration lives in [`omacom-io/omarchy-iso`](https://github.com/omacom-io/omarchy-iso).
+The official project directs feature proposals to [Omarchy Suggestions](https://github.com/basecamp/omarchy/discussions/categories/suggestions). This community-maintained launcher was submitted there as [discussion #7850](https://github.com/basecamp/omarchy/discussions/7850), requesting—if maintainers want it—a small user-driven guide link under Omarchy's existing “Omarchy on…” page. The launcher does not belong in `basecamp/omarchy/install/`, which contains target-side installation steps; ISO orchestration lives in [`omacom-io/omarchy-iso`](https://github.com/omacom-io/omarchy-iso).
 
 No upstream acceptance is claimed. The clean local QEMU matrix, a one-shot
 live boot of the unchanged current official ISO, and a separate disposable
 full install using the official repository's acceptance harness have passed.
-The immutable `v0.2.0` release is the version proposed to maintainers. See
+The immutable [`v0.2.0`](https://github.com/bhanuprassad/omarchy-jump/releases/tag/v0.2.0) release is the version proposed to maintainers. See
 [docs/UPSTREAM.md](docs/UPSTREAM.md) for the verified contribution route,
 completed release checklist, test-composition limitation, and discussion
-draft.
+record.
 
 ## License
 

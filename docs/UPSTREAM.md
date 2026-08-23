@@ -22,12 +22,15 @@ Checked against the `quattro` branches on 2026-08-22:
   Secure Boot disabled. That plan—not this launcher—owns the future signed
   shim/UKI design.
 
-The first upstream action is therefore a Suggestions discussion proposing a
-community-maintained launcher for the unchanged official ISO. If maintainers
-want documentation, the smallest follow-up is a link under `manual/49-omarchy-on.md`.
-If they want first-class ISO integration, design and acceptance work belongs
-with `omacom-io/omarchy-iso`; do not place host-side boot orchestration under
-`basecamp/omarchy/install/` without explicit direction.
+The first upstream action was therefore a Suggestions discussion proposing a
+community-maintained launcher for the unchanged official ISO. It was submitted
+as [discussion #7850](https://github.com/basecamp/omarchy/discussions/7850) on
+2026-08-23. Submission is not acceptance, support, or endorsement. If
+maintainers want documentation, the smallest follow-up is a link under
+`manual/49-omarchy-on.md`. If they want first-class ISO integration, design and
+acceptance work belongs with `omacom-io/omarchy-iso`; do not place host-side
+boot orchestration under `basecamp/omarchy/install/` without explicit
+direction.
 
 ## Release gates before posting
 
@@ -61,7 +64,10 @@ tests are compositional rather than one continuous VM run. Release `v0.2.0`
 is the immutable proposal target. Completing the checklist does not imply
 upstream review, acceptance, support, or endorsement.
 
-## Suggested discussion draft
+## Submitted proposal outline
+
+The published discussion expands this outline with immutable `v0.2.0` source,
+CI, support-matrix, security, and full-install evidence links.
 
 **Title:** Community-tested launcher to boot the official Omarchy ISO once from
 an existing Linux host
