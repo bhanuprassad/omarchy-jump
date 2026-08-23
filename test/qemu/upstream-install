@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+# Run the official Omarchy ISO interactive install acceptance phase on a
+# non-Omarchy host. The upstream harness is archived from one exact commit and
+# only its host OVMF paths are adapted; the installer interaction is unchanged.
+
+set -Eeuo pipefail
+export LC_ALL=C
+umask 077
+
+readonly UPSTREAM_COMMIT="0c1333837f73835ee34c9310b94bb38c0a2250c7"
+readonly UPSTREAM_HARNESS_SHA256="fbc236a674464743c6ff8e4cc53be932dc36a16c9fcb159932006e9d7452439c"
+readonly OFFICIAL_ISO_SHA256="9224fab3720560f771969a99a499e5f7e0f8e2d6a0681d872d52f05fb5003da4"
+readonly OFFICIAL_SIGNATURE_SHA256="05a2765f7ec223473e1390c608ea1fa771fdabf9f90287fe5b448d7c32ceb727"
+readonly OFFICIAL_FINGERPRINT="40DFB630FF42BCFFB047046CF0134EE680CAC571"
+readonly OVMF_CODE="/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"
+readonly OVMF_VARS="/usr/share/OVMF/OVMF_VARS_4M.fd"
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+iso="${OMARCHY_OFFICIAL_ISO:-/tmp/omarchy-4.0.0.iso}"
+signature="${OMARCHY_OFFICIAL_SIGNATURE:-${iso}.sig}"
+upstream_checkout="${OMARCHY_ISO_CHECKOUT:-/tmp/omarchy-iso-quattro}"
+result_root="${OMARCHY_QEMU_RESULTS:-$repo_root/test-runs/upstream-install-$(date +%Y%m%d-%H%M%S)}"
+ssh_port="${OMARCHY_INSTALL_SSH_PORT:-24222}"
+memory_mb="${OMARCHY_INSTALL_MEMORY_MB:-9216}"
+install_timeout="${OMARCHY_INSTALL_TIMEOUT_SECONDS:-3000}"
+http_port=0
+started_at="$(date --iso-8601=seconds)"
+
+upstream_copy=""
+harness_log=""
+base_disk=""
+base_ovmf=""
+install_serial=""
+run_directory=""
+harness_status="not-started"
+upstream_patched_sha256="missing"
+base_disk_sha256="missing"
+base_disk_virtual_bytes="missing"
+base_disk_file_bytes="missing"
+base_disk_allocated_bytes="missing"
+base_ovmf_sha256="missing"
+install_serial_sha256="missing"
+harness_log_sha256="missing"
+greeter_screenshot_sha256="missing"
+reboot_screenshot_sha256="missing"
+installed_screenshot_sha256="missing"
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || {
+    printf 'missing upstream-install dependency: %s\n' "$1" >&2
+    exit 1
+  }
+}
+
+for command_name in awk convert curl find git gpg gpgv grep jq openssl qemu-img \
+  qemu-system-x86_64 sed sha256sum socat ssh ssh-keygen ss stat tar tesseract \
+  timeout; do
+  need "$command_name"
+done
+
+[[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] || {
+  printf '/dev/kvm is unavailable; the full-install gate requires KVM\n' >&2
+  exit 1
+}
+[[ "$ssh_port" =~ ^[0-9]+$ && "$ssh_port" -ge 1024 && "$ssh_port" -lt 65535 ]] || {
+  printf 'OMARCHY_INSTALL_SSH_PORT must be between 1024 and 65534\n' >&2
+  exit 1
+}
+[[ "$memory_mb" =~ ^[0-9]+$ && "$memory_mb" -ge 8192 ]] || {
+  printf 'OMARCHY_INSTALL_MEMORY_MB must be at least 8192\n' >&2
+  exit 1
+}
+[[ "$install_timeout" =~ ^[0-9]+$ && "$install_timeout" -ge 600 ]] || {
+  printf 'OMARCHY_INSTALL_TIMEOUT_SECONDS must be at least 600\n' >&2
+  exit 1
+}
+http_port=$((ssh_port + 1))
+for port in "$ssh_port" "$http_port"; do
+  if ss -H -ltn "sport = :$port" | grep -q .; then
+    printf 'required localhost port is already in use: %s\n' "$port" >&2
+    exit 1
+  fi
+done
+
+[[ ! -e "$result_root" && ! -L "$result_root" ]] || {
+  printf 'upstream-install result directory must be fresh: %s\n' "$result_root" >&2
+  exit 1
+}
+[[ "$result_root" != *,* && "$result_root" != *$'\n'* ]] || {
+  printf 'upstream-install result path contains a QEMU-unsafe character\n' >&2
+  exit 1
+}
+mkdir -p -- "$result_root"
+chmod 0700 -- "$result_root"
+result_root="$(readlink -f -- "$result_root")"
+upstream_copy="$result_root/upstream"
+harness_log="$result_root/harness.log"
+
+write_result() {
+  local exit_status=$?
+  local result_status=FAIL
+  local temporary=""
+
+  trap - EXIT
+  set +e
+  ((exit_status == 0)) && result_status=PASS
+  [[ ! -f "$base_disk" ]] || {
+    local disk_info=""
+
+    base_disk_file_bytes="$(stat -c '%s' -- "$base_disk")"
+    disk_info="$(qemu-img info --output=json "$base_disk")"
+    base_disk_virtual_bytes="$(jq -r '."virtual-size"' <<<"$disk_info")"
+    base_disk_allocated_bytes="$(jq -r '."actual-size"' <<<"$disk_info")"
+    base_disk_sha256="$(sha256sum "$base_disk" | awk '{ print $1 }')"
+  }
+  [[ ! -f "$base_ovmf" ]] || base_ovmf_sha256="$(sha256sum "$base_ovmf" | awk '{ print $1 }')"
+  [[ ! -f "$install_serial" ]] || install_serial_sha256="$(sha256sum "$install_serial" | awk '{ print $1 }')"
+  [[ ! -f "$harness_log" ]] || harness_log_sha256="$(sha256sum "$harness_log" | awk '{ print $1 }')"
+  if [[ -n "$run_directory" ]]; then
+    [[ ! -f "$run_directory/success-installer-00-greeter.png" ]] ||
+      greeter_screenshot_sha256="$(sha256sum "$run_directory/success-installer-00-greeter.png" | awk '{ print $1 }')"
+    [[ ! -f "$run_directory/success-installer-15-reboot.png" ]] ||
+      reboot_screenshot_sha256="$(sha256sum "$run_directory/success-installer-15-reboot.png" | awk '{ print $1 }')"
+    [[ ! -f "$run_directory/success-first-boot-06-bootstrap-complete.png" ]] ||
+      installed_screenshot_sha256="$(sha256sum "$run_directory/success-first-boot-06-bootstrap-complete.png" | awk '{ print $1 }')"
+  fi
+  temporary="$(mktemp "$result_root/.result.env.XXXXXX")"
+  {
+    printf 'schema=1\n'
+    printf 'status=%s\n' "$result_status"
+    printf 'exit_status=%s\n' "$exit_status"
+    printf 'harness_exit_status=%s\n' "$harness_status"
+    printf 'started_at=%s\n' "$started_at"
+    printf 'finished_at=%s\n' "$(date --iso-8601=seconds)"
+    printf 'launcher_commit=%s\n' "$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || printf unknown)"
+    printf 'launcher_dirty=%s\n' "$([[ -z "$(git -C "$repo_root" status --porcelain 2>/dev/null)" ]] && printf 0 || printf 1)"
+    printf 'launcher_sha256=%s\n' "$(sha256sum "$repo_root/omarchy-jump.sh" | awk '{ print $1 }')"
+    printf 'upstream_commit=%s\n' "$UPSTREAM_COMMIT"
+    printf 'upstream_harness_sha256=%s\n' "$UPSTREAM_HARNESS_SHA256"
+    printf 'adapted_harness_sha256=%s\n' "$upstream_patched_sha256"
+    printf 'official_iso_sha256=%s\n' "$OFFICIAL_ISO_SHA256"
+    printf 'official_signature_sha256=%s\n' "$OFFICIAL_SIGNATURE_SHA256"
+    printf 'official_fingerprint=%s\n' "$OFFICIAL_FINGERPRINT"
+    printf 'qemu_binary_sha256=%s\n' "$(sha256sum "$(command -v qemu-system-x86_64)" | awk '{ print $1 }')"
+    printf 'ovmf_code_sha256=%s\n' "$(sha256sum "$OVMF_CODE" | awk '{ print $1 }')"
+    printf 'ovmf_vars_template_sha256=%s\n' "$(sha256sum "$OVMF_VARS" | awk '{ print $1 }')"
+    printf 'ovmf_vars_final_sha256=%s\n' "$base_ovmf_sha256"
+    printf 'installed_disk_virtual_bytes=%s\n' "$base_disk_virtual_bytes"
+    printf 'installed_disk_file_bytes=%s\n' "$base_disk_file_bytes"
+    printf 'installed_disk_allocated_bytes=%s\n' "$base_disk_allocated_bytes"
+    printf 'installed_disk_sha256=%s\n' "$base_disk_sha256"
+    printf 'install_serial_sha256=%s\n' "$install_serial_sha256"
+    printf 'harness_log_sha256=%s\n' "$harness_log_sha256"
+    printf 'greeter_screenshot_sha256=%s\n' "$greeter_screenshot_sha256"
+    printf 'reboot_screenshot_sha256=%s\n' "$reboot_screenshot_sha256"
+    printf 'installed_screenshot_sha256=%s\n' "$installed_screenshot_sha256"
+  } >"$temporary"
+  chmod 0600 -- "$temporary"
+  mv -T -- "$temporary" "$result_root/result.env"
+  exit "$exit_status"
+}
+trap write_result EXIT
+
+[[ -f "$iso" && ! -L "$iso" ]] || {
+  printf 'official ISO must be a regular non-symlink file: %s\n' "$iso" >&2
+  exit 1
+}
+[[ -f "$signature" && ! -L "$signature" ]] || {
+  printf 'official signature must be a regular non-symlink file: %s\n' "$signature" >&2
+  exit 1
+}
+iso="$(readlink -f -- "$iso")"
+signature="$(readlink -f -- "$signature")"
+[[ "$iso" != *,* && "$iso" != *$'\n'* ]] || {
+  printf 'official ISO path contains a QEMU-unsafe character\n' >&2
+  exit 1
+}
+[[ "$(sha256sum "$iso" | awk '{ print $1 }')" == "$OFFICIAL_ISO_SHA256" ]] || {
+  printf 'official ISO SHA-256 mismatch\n' >&2
+  exit 1
+}
+[[ "$(sha256sum "$signature" | awk '{ print $1 }')" == "$OFFICIAL_SIGNATURE_SHA256" ]] || {
+  printf 'official signature SHA-256 mismatch\n' >&2
+  exit 1
+}
+[[ -r "$OVMF_CODE" && -r "$OVMF_VARS" ]] || {
+  printf 'required Ubuntu OVMF files are unavailable\n' >&2
+  exit 1
+}
+
+verify_home="$result_root/official-verification"
+mkdir -m 0700 -- "$verify_home"
+gpg --batch --no-options --homedir "$verify_home" \
+  --import "$repo_root/keys/omarchy-release.asc" >/dev/null 2>&1
+gpgv --status-fd 1 --keyring "$verify_home/pubring.kbx" -- \
+  "$signature" "$iso" >"$verify_home/status" 2>/dev/null
+grep -Fq "[GNUPG:] VALIDSIG $OFFICIAL_FINGERPRINT " "$verify_home/status" || {
+  printf 'official ISO was not signed by the pinned release key\n' >&2
+  exit 1
+}
+
+git -C "$upstream_checkout" cat-file -e "$UPSTREAM_COMMIT^{commit}" 2>/dev/null || {
+  printf 'OMARCHY_ISO_CHECKOUT lacks required commit %s\n' "$UPSTREAM_COMMIT" >&2
+  exit 1
+}
+mkdir -- "$upstream_copy"
+git -C "$upstream_checkout" archive --format=tar "$UPSTREAM_COMMIT" |
+  tar -x -C "$upstream_copy"
+upstream_harness="$upstream_copy/bin/omarchy-iso-test"
+[[ "$(sha256sum "$upstream_harness" | awk '{ print $1 }')" == "$UPSTREAM_HARNESS_SHA256" ]] || {
+  printf 'archived upstream acceptance harness hash mismatch\n' >&2
+  exit 1
+}
+
+# The official harness targets an Arch/Omarchy host. Adapt only the two OVMF
+# package paths for Ubuntu; its QMP/OCR installer-driving logic stays intact.
+[[ "$(grep -Fxc 'OVMF_CODE="/usr/share/edk2/x64/OVMF_CODE.4m.fd"' "$upstream_harness")" == 1 ]]
+[[ "$(grep -Fxc 'OVMF_VARS_TEMPLATE="/usr/share/edk2/x64/OVMF_VARS.4m.fd"' "$upstream_harness")" == 1 ]]
+sed -i \
+  -e 's#/usr/share/edk2/x64/OVMF_CODE.4m.fd#/usr/share/OVMF/OVMF_CODE_4M.secboot.fd#' \
+  -e 's#/usr/share/edk2/x64/OVMF_VARS.4m.fd#/usr/share/OVMF/OVMF_VARS_4M.fd#' \
+  "$upstream_harness"
+upstream_patched_sha256="$(sha256sum "$upstream_harness" | awk '{ print $1 }')"
+
+shim_directory="$result_root/host-shims"
+mkdir -m 0700 -- "$shim_directory"
+cat >"$shim_directory/omarchy-pkg-add" <<'SHIM'
+#!/bin/bash
+set -euo pipefail
+printf 'host dependencies were preflighted by omarchy-jump; not installing: %s\n' "$*"
+SHIM
+convert_binary="$(command -v convert)"
+{
+  printf '#!/bin/bash\n'
+  printf 'exec %q "$@"\n' "$convert_binary"
+} >"$shim_directory/magick"
+chmod 0755 -- "$shim_directory/omarchy-pkg-add" "$shim_directory/magick"
+
+printf 'running official omarchy-iso acceptance install at commit %s\n' "$UPSTREAM_COMMIT"
+set +e
+PATH="$shim_directory:$PATH" \
+  "$upstream_harness" "$iso" --install-only --no-preview \
+  --memory "$memory_mb" --timeout "$install_timeout" --port "$ssh_port" \
+  2>&1 | tee "$harness_log"
+harness_status=${PIPESTATUS[0]}
+set -e
+((harness_status == 0)) || exit "$harness_status"
+
+base_directory="$upstream_copy/test-runs/$(basename "$iso" .iso)"
+base_disk="$base_directory/base.qcow2"
+base_ovmf="$base_directory/OVMF_VARS.4m.fd"
+mapfile -t run_directories < <(find "$base_directory/runs" -mindepth 1 -maxdepth 1 -type d -print)
+((${#run_directories[@]} == 1)) || {
+  printf 'official harness did not create exactly one run directory\n' >&2
+  exit 1
+}
+run_directory="${run_directories[0]}"
+install_serial="$run_directory/install-serial.log"
+
+test -s "$base_disk"
+test -s "$base_ovmf"
+test -s "$install_serial"
+test -s "$run_directory/success-installer-00-greeter.png"
+test -s "$run_directory/success-installer-14-install-started.png"
+test -s "$run_directory/success-installer-15-reboot.png"
+test -s "$run_directory/success-first-boot-06-bootstrap-complete.png"
+grep -Fq 'Install finished. Confirming the reboot prompt.' "$harness_log"
+grep -Fq 'Installed system is up. Saving base image.' "$harness_log"
+grep -Fq 'Base image ready:' "$harness_log"
+qemu-img check -q "$base_disk"
+
+printf 'official full installation and installed-system boot passed\n'

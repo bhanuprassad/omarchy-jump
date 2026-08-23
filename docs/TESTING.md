@@ -190,3 +190,34 @@ A full installation test is a separate destructive gate. It must use a newly
 created disposable target disk and Omarchy's supported automation, prove the
 installed system boots, and never expose a workstation or reused VM disk to the
 installer.
+
+The full-install adapter runs the official repository's real QMP/OCR
+`omarchy-iso-test --install-only` flow from pinned upstream commit
+`0c1333837f73835ee34c9310b94bb38c0a2250c7`. It archives that commit into the
+private result tree, verifies the upstream harness hash, and changes only the
+two Arch-host OVMF package paths to their Ubuntu equivalents. A small private
+`magick` wrapper uses ImageMagick 6's `convert`; dependency installation is
+replaced by an explicit host preflight. The configurator, disk warning,
+installer dashboard, reboot prompt, first installed-system boot, console SSH
+bootstrap, and clean shutdown remain the official harness's code.
+
+Prepare a current checkout containing the pinned commit, then run:
+
+```bash
+git clone https://github.com/omacom-io/omarchy-iso.git /tmp/omarchy-iso-quattro
+git -C /tmp/omarchy-iso-quattro fetch origin quattro
+./test/qemu/upstream-install
+```
+
+The defaults use the same exact `/tmp/omarchy-4.0.0.iso` and detached signature
+as the `official` row, 9216 MiB of RAM, localhost SSH ports 24222-24223, a fresh
+40 GiB qcow2 disk, and a fresh OVMF variable store. Override the checkout,
+ports, memory, timeout, or a fresh private result path with the documented
+`OMARCHY_ISO_CHECKOUT`, `OMARCHY_INSTALL_*`, and `OMARCHY_QEMU_RESULTS`
+variables in the script.
+
+This direct official-harness install composes with the separate launcher row:
+the launcher row proves the unchanged ISO is reached through `omarchy-jump`
+and releases its source; the upstream flow proves that exact signed ISO can
+erase a newly created disposable disk, finish installation, and boot the
+installed system. Neither test touches a workstation disk.
