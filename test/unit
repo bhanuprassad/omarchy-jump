@@ -1,0 +1,496 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016,SC2034
+
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# shellcheck source=../omarchy-jump.sh
+source "$repo_root/omarchy-jump.sh"
+
+pass_count=0
+
+pass() {
+  pass_count=$((pass_count + 1))
+}
+
+assert_equal() {
+  local expected="$1"
+  local actual="$2"
+  local description="$3"
+
+  if [[ "$actual" != "$expected" ]]; then
+    printf 'FAIL: %s\nexpected: %q\nactual:   %q\n' "$description" "$expected" "$actual" >&2
+    exit 1
+  fi
+  pass
+}
+
+assert_file_contains() {
+  local file="$1"
+  local expected="$2"
+  local description="$3"
+
+  if ! grep -Fq -- "$expected" "$file"; then
+    printf 'FAIL: %s\nmissing: %s\n' "$description" "$expected" >&2
+    sed -n '1,120p' "$file" >&2
+    exit 1
+  fi
+  pass
+}
+
+assert_success() {
+  local description="$1"
+  shift
+
+  if ! "$@"; then
+    printf 'FAIL: expected success: %s\n' "$description" >&2
+    exit 1
+  fi
+  pass
+}
+
+assert_failure() {
+  local description="$1"
+  shift
+
+  if ("$@") >/dev/null 2>&1; then
+    printf 'FAIL: expected failure: %s\n' "$description" >&2
+    exit 1
+  fi
+  pass
+}
+
+test_option_parsing() {
+  assert_success "valid local ISO options" bash -c '
+    source "$1"
+    parse_options --iso /tmp/omarchy.iso --signature /tmp/omarchy.iso.sig --no-reboot
+    [[ $ISO_SOURCE == /tmp/omarchy.iso && $SIGNATURE_SOURCE == /tmp/omarchy.iso.sig && $REBOOT == 0 ]]
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "missing --iso value" bash -c 'source "$1"; parse_options --iso' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "conflicting ISO sources" bash -c \
+    'source "$1"; parse_options --iso /tmp/a.iso --url https://example.test/a.iso' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "signature without local ISO" bash -c \
+    'source "$1"; parse_options --signature /tmp/a.sig' _ "$repo_root/omarchy-jump.sh"
+  assert_success "signature URL is independent of option order" bash -c '
+    source "$1"
+    parse_options --signature-url https://example.test/a.sig --url https://example.test/a.iso
+    [[ $ISO_URL == https://example.test/a.iso && $SIGNATURE_URL == https://example.test/a.sig ]]
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_success "explicit USB mode" bash -c '
+    source "$1"
+    parse_options --usb /dev/disk/by-id/usb-fixture
+    [[ $USB_MODE == 1 && $USB_DEVICE == /dev/disk/by-id/usb-fixture ]]
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "USB mode with no-reboot" bash -c \
+    'source "$1"; parse_options --usb /dev/disk/by-id/usb-fixture --no-reboot' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "production USB confirmation bypass" bash -c \
+    'source "$1"; parse_options --usb /dev/disk/by-id/usb-fixture --yes' _ "$repo_root/omarchy-jump.sh"
+}
+
+test_url_validation() {
+  assert_success "valid HTTPS URL" validate_https_url "https://iso.omarchy.org/omarchy-4.0.0.iso" "test URL"
+  assert_failure "HTTP URL" bash -c \
+    'source "$1"; validate_https_url http://iso.example.test/file.iso test' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "URL whitespace" bash -c \
+    'source "$1"; validate_https_url "https://example.test/bad file.iso" test' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "URL shell metacharacter" bash -c \
+    'source "$1"; validate_https_url "https://example.test/bad\\path" test' _ "$repo_root/omarchy-jump.sh"
+}
+
+test_paths() {
+  assert_success "safe ISO path" safe_iso_path "/var/lib/omarchy-jump/images/omarchy-4.0.0.iso"
+  assert_failure "parent traversal" safe_iso_path "/var/lib/../evil.iso"
+  assert_failure "GRUB metacharacters" safe_iso_path "/var/lib/evil';halt.iso"
+  assert_equal "/var/lib/image.iso" "$(join_absolute_paths / /var/lib/image.iso)" "root path join"
+  assert_equal "/@/var/lib/image.iso" "$(join_absolute_paths /@ /var/lib/image.iso)" "Btrfs path join"
+}
+
+make_loopback_tree() {
+  local root="$1"
+  local malicious_argument="${2-}"
+
+  mkdir -p "$root/boot/grub" "$root/arch/boot/x86_64" "$root/arch/x86_64"
+  : >"$root/arch/boot/x86_64/vmlinuz-linux-t2"
+  : >"$root/arch/boot/x86_64/initramfs-linux-t2.img"
+  printf 'fixture-root-image\n' >"$root/arch/x86_64/airootfs.sfs"
+  printf '%s\n' \
+    "menuentry \"Omarchy (x86_64)\" --class arch --id 'archlinux' {" \
+    "  linux /arch/boot/x86_64/vmlinuz-linux-t2 archisobasedir=arch img_dev=UUID=fixture img_loop=\"\${iso_path}\" quiet $malicious_argument" \
+    "  initrd /arch/boot/x86_64/initramfs-linux-t2.img" \
+    "}" >"$root/boot/grub/loopback.cfg"
+}
+
+test_loopback_parser() {
+  local fixture_root=""
+
+  fixture_root="$(mktemp -d)"
+  make_loopback_tree "$fixture_root"
+  ISO_MOUNT="$fixture_root"
+  parse_loopback_config
+  assert_equal "/arch/boot/x86_64/vmlinuz-linux-t2" "$KERNEL_PATH" "kernel path"
+  assert_equal "/arch/boot/x86_64/initramfs-linux-t2.img" "${INITRD_PATHS[0]}" "initrd path"
+  assert_equal "archisobasedir=arch" "${ISO_KERNEL_ARGS[0]}" "upstream basedir retained"
+  assert_equal "quiet" "${ISO_KERNEL_ARGS[1]}" "safe upstream argument retained"
+  assert_equal "19" "$ROOT_IMAGE_BYTES" "root image size"
+  ISO_MOUNT=""
+  rm -rf -- "$fixture_root"
+
+  fixture_root="$(mktemp -d)"
+  make_loopback_tree "$fixture_root" 'evil;halt'
+  assert_failure "malicious kernel argument" bash -c '
+    source "$1"
+    ISO_MOUNT="$2"
+    parse_loopback_config
+  ' _ "$repo_root/omarchy-jump.sh" "$fixture_root"
+  rm -rf -- "$fixture_root"
+}
+
+test_menu_rendering() {
+  local rendered=""
+
+  rendered="$(mktemp)"
+  KERNEL_PATH="/arch/boot/x86_64/vmlinuz-linux-t2"
+  INITRD_PATHS=("/arch/boot/x86_64/initramfs-linux-t2.img")
+  ISO_KERNEL_ARGS=("archisobasedir=arch" "quiet")
+  GRUB_PARTMAP_MODULE="part_gpt"
+  GRUB_FS_MODULE="btrfs"
+  GRUB_FS_UUID="11111111-2222-3333-4444-555555555555"
+  GRUB_ISO_PATH="/@/var/lib/omarchy-jump/images/fixture.iso"
+  INITRAMFS_ISO_PATH="/var/lib/omarchy-jump/images/fixture.iso"
+  INITRAMFS_IMG_FLAGS="img_flags=subvol=@"
+  emit_menuentry "$rendered"
+
+  assert_file_contains "$rendered" "--id 'omarchy-jump'" "stable menu ID"
+  assert_file_contains "$rendered" "search --no-floppy --fs-uuid --set=omarchy_iso '11111111-2222-3333-4444-555555555555'" "UUID search"
+  assert_file_contains "$rendered" 'loopback loop ($omarchy_iso)$isofile' "selected GRUB root"
+  assert_file_contains "$rendered" "img_loop=/var/lib/omarchy-jump/images/fixture.iso" "initramfs-relative path"
+  assert_file_contains "$rendered" "img_flags=subvol=@" "Btrfs subvolume flag"
+  assert_file_contains "$rendered" "copytoram=y" "copy-to-RAM requirement"
+  rm -f -- "$rendered"
+}
+
+test_release_key() {
+  assert_success "pinned release-key fingerprint" validate_release_key
+  RELEASE_FINGERPRINT="0000000000000000000000000000000000000000"
+  assert_failure "wrong pinned release-key fingerprint" validate_release_key
+  RELEASE_FINGERPRINT="$OFFICIAL_RELEASE_FINGERPRINT"
+}
+
+test_secure_boot_state_reconciliation() {
+  assert_equal enabled "$(reconcile_secure_boot_states enabled enabled disabled)" \
+    "matching enabled Secure Boot probes"
+  assert_equal disabled "$(reconcile_secure_boot_states disabled disabled disabled)" \
+    "matching disabled Secure Boot probes"
+  assert_equal enabled "$(reconcile_secure_boot_states unknown enabled disabled)" \
+    "firmware-enabled state without mokutil"
+  assert_equal disabled "$(reconcile_secure_boot_states disabled unknown disabled)" \
+    "mokutil-disabled state without readable firmware variable"
+  assert_equal unknown "$(reconcile_secure_boot_states disabled enabled disabled)" \
+    "disagreeing Secure Boot probes"
+  assert_equal unknown "$(reconcile_secure_boot_states enabled unknown enabled)" \
+    "enabled report conflicts with firmware SetupMode"
+  assert_equal disabled "$(reconcile_secure_boot_states unknown unknown enabled)" \
+    "firmware SetupMode proves enforcement disabled"
+  assert_equal unknown "$(reconcile_secure_boot_states unknown unknown unknown)" \
+    "unprovable Secure Boot state"
+}
+
+test_reserved_menu_id_detection() {
+  local config=""
+
+  config="$(mktemp)"
+  printf '%s\n' \
+    "menuentry 'owned' --id 'omarchy-jump' {" \
+    "menuentry 'double' --id \"omarchy-jump\" {" \
+    "menuentry 'continued' \\" \
+    "  --id omarchy-jump {" \
+    "menuentry 'split-value' --id \\" \
+    "  'omarchy-jump' {" >"$config"
+  assert_equal "4" "$(managed_entry_count "$config")" "all reserved menu-ID quote and continuation forms"
+  rm -f -- "$config"
+}
+
+test_vendor_grub_stub_parser() {
+  local stub=""
+  local uuid="01234567-89ab-cdef-0123-456789abcdef"
+
+  stub="$(mktemp)"
+  printf '%s\n' \
+    "search --no-floppy --fs-uuid --set=dev $uuid" \
+    'set prefix=($dev)/grub2' \
+    'configfile $prefix/grub.cfg' >"$stub"
+  assert_success "three-command vendor GRUB stub" verify_vendor_grub_stub "$stub" "$uuid" /grub2
+
+  printf '%s\n' \
+    "search --no-floppy --root-dev-only --fs-uuid --set=dev $uuid" \
+    'set prefix=($dev)/grub2' \
+    'export $prefix' \
+    'configfile $prefix/grub.cfg' >"$stub"
+  assert_success "Enterprise Linux vendor GRUB stub" verify_vendor_grub_stub "$stub" "$uuid" /grub2
+
+  printf '%s\n' \
+    "search --fs-uuid --set=root $uuid" \
+    'set prefix=($root)/boot/grub2' \
+    'configfile ($root)/boot/grub2/grub.cfg' >"$stub"
+  assert_success "expanded Fedora vendor GRUB config path" verify_vendor_grub_stub "$stub" "$uuid" /boot/grub2
+
+  printf '%s\n' \
+    "search --fs-uuid --set=root $uuid" \
+    'set prefix=($root)/boot/grub2' \
+    'configfile ($root)/grub2/grub.cfg' >"$stub"
+  assert_failure "expanded vendor GRUB config path mismatch" bash -c '
+    source "$1"
+    verify_vendor_grub_stub "$2" "$3" /boot/grub2
+  ' _ "$repo_root/omarchy-jump.sh" "$stub" "$uuid"
+
+  printf '%s\n' \
+    "search --no-floppy --root-dev-only --root-dev-only --fs-uuid --set=dev $uuid" \
+    'set prefix=($dev)/grub2' \
+    'export $prefix' \
+    'configfile $prefix/grub.cfg' >"$stub"
+  assert_failure "duplicate root-device constraint" bash -c '
+    source "$1"
+    verify_vendor_grub_stub "$2" "$3" /grub2
+  ' _ "$repo_root/omarchy-jump.sh" "$stub" "$uuid"
+
+  printf '%s\n' \
+    "search --no-floppy --root-dev-only --fs-uuid --set=dev $uuid" \
+    'set prefix=($dev)/grub2' \
+    'insmod chain' \
+    'configfile $prefix/grub.cfg' >"$stub"
+  assert_failure "arbitrary vendor-stub command" bash -c '
+    source "$1"
+    verify_vendor_grub_stub "$2" "$3" /grub2
+  ' _ "$repo_root/omarchy-jump.sh" "$stub" "$uuid"
+
+  rm -f -- "$stub"
+}
+
+test_grub_environment_contract() {
+  local config=""
+  local environment=""
+
+  config="$(mktemp)"
+  environment="$(mktemp)"
+  GRUB_CONFIG="$config"
+  GRUB_ENV="$environment"
+
+  printf '%s\n' \
+    'load_env' \
+    'if [ "${next_entry}" ] ; then' \
+    '  set default="${next_entry}"' \
+    '  set next_entry=' \
+    '  save_env next_entry' \
+    'fi' >"$config"
+  assert_success "implicit expected GRUB environment contract" verify_boot_contract
+
+  printf '%s\n' \
+    'load_env saved_entry' \
+    'if [ "${next_entry}" ] ; then' \
+    '  set default="${next_entry}"' \
+    '  set next_entry=' \
+    '  save_env next_entry' \
+    'fi' >"$config"
+  assert_failure "load whitelist excluding next_entry" bash -c '
+    source "$1"
+    GRUB_CONFIG="$2"
+    GRUB_ENV="$3"
+    verify_boot_contract
+  ' _ "$repo_root/omarchy-jump.sh" "$config" "$environment"
+
+  printf '%s\n' \
+    'load_env --file /tmp/unrelated-grubenv next_entry' \
+    'if [ "${next_entry}" ] ; then' \
+    '  set default="${next_entry}"' \
+    '  set next_entry=' \
+    '  save_env --file /tmp/unrelated-grubenv next_entry' \
+    'fi' >"$config"
+  assert_failure "long-form alternate GRUB environment target" bash -c '
+    source "$1"
+    GRUB_CONFIG="$2"
+    GRUB_ENV="$3"
+    verify_boot_contract
+  ' _ "$repo_root/omarchy-jump.sh" "$config" "$environment"
+
+  printf '%s\n' \
+    'set env_block=/unsafe/grubenv' \
+    'load_env --file "$env_block" next_entry' \
+    'if [ "${next_entry}" ] ; then' \
+    '  set default="${next_entry}"' \
+    '  set next_entry=' \
+    '  save_env --file "$env_block" next_entry' \
+    'fi' >"$config"
+  assert_failure "external env_block indirection" bash -c '
+    source "$1"
+    GRUB_CONFIG="$2"
+    GRUB_ENV="$3"
+    verify_boot_contract
+  ' _ "$repo_root/omarchy-jump.sh" "$config" "$environment"
+
+  printf '%s\n' \
+    'load_env next_entry' \
+    'if [ "${next_entry}" ] ; then' \
+    '  set default="${next_entry}"' \
+    '  set next_entry=' \
+    '  save_env saved_entry # next_entry' \
+    'fi' >"$config"
+  assert_failure "comment cannot fake next_entry persistence" bash -c '
+    source "$1"
+    GRUB_CONFIG="$2"
+    GRUB_ENV="$3"
+    verify_boot_contract
+  ' _ "$repo_root/omarchy-jump.sh" "$config" "$environment"
+
+  printf '%s\n' \
+    'load_env next_entry' \
+    'if false ; then' \
+    '  if [ "${next_entry}" ] ; then' \
+    '    set default="${next_entry}"' \
+    '    set next_entry=' \
+    '    save_env next_entry' \
+    '  fi' \
+    'fi' >"$config"
+  assert_failure "nested false branch cannot prove one-shot clearing" bash -c '
+    source "$1"
+    GRUB_CONFIG="$2"
+    GRUB_ENV="$3"
+    verify_boot_contract
+  ' _ "$repo_root/omarchy-jump.sh" "$config" "$environment"
+
+  printf '%s\n' \
+    'if [ -f ${config_directory}/grubenv ]; then' \
+    '  load_env -f ${config_directory}/grubenv' \
+    'elif [ -s $prefix/grubenv ]; then' \
+    '  load_env' \
+    'fi' \
+    'if [ "${next_entry}" ] ; then' \
+    '  set default="${next_entry}"' \
+    '  set next_entry=' \
+    '  save_env next_entry' \
+    'fi' >"$config"
+  GRUB_ENV_CONTROL_STATE_SAFE=1
+  assert_success "mutually exclusive config-directory environment load" verify_boot_contract
+
+  printf '%s\n' \
+    'if [ -f ${config_directory}/grubenv ]; then' \
+    '  load_env -f /tmp/unrelated-grubenv' \
+    'elif [ -s $prefix/grubenv ]; then' \
+    '  load_env' \
+    'fi' \
+    'if [ "${next_entry}" ] ; then' \
+    '  set default="${next_entry}"' \
+    '  set next_entry=' \
+    '  save_env next_entry' \
+    'fi' >"$config"
+  assert_failure "config-directory branch cannot load an alternate environment" bash -c '
+    source "$1"
+    GRUB_CONFIG="$2"
+    GRUB_ENV="$3"
+    GRUB_ENV_CONTROL_STATE_SAFE=1
+    verify_boot_contract
+  ' _ "$repo_root/omarchy-jump.sh" "$config" "$environment"
+  GRUB_ENV_CONTROL_STATE_SAFE=0
+
+  rm -f -- "$config" "$environment"
+}
+
+test_persistent_default_safety() {
+  local config=""
+  local environment=""
+  local editenv=""
+
+  config="$(mktemp)"
+  environment="$(mktemp)"
+  editenv="$(mktemp)"
+  chmod 0755 "$editenv"
+  printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    'test "$2" = list' \
+    'test -z "${MOCK_GRUB_ENVIRONMENT_OUTPUT:-}" || printf "%s\n" "$MOCK_GRUB_ENVIRONMENT_OUTPUT"' \
+    'exit 0' >"$editenv"
+
+  printf '%s\n' \
+    'set default="${saved_entry}"' \
+    '### BEGIN /etc/grub.d/08_fallback_counting ###' \
+    'insmod increment' \
+    '# Check if boot_counter exists and boot_success=0.' \
+    'if [ -n "${boot_counter}" -a "${boot_success}" = "0" ]; then' \
+    '  if [ "${boot_counter}" = "0" -o "${boot_counter}" = "-1" ]; then' \
+    '    set default=1' \
+    '    set boot_counter=-1' \
+    '  else' \
+    '    decrement boot_counter' \
+    '  fi' \
+    '  save_env boot_counter' \
+    'fi' \
+    '### END /etc/grub.d/08_fallback_counting ###' >"$config"
+  GRUB_CONFIG="$config"
+  GRUB_ENV="$environment"
+  GRUB_EDITENV="$editenv"
+  MOCK_GRUB_ENVIRONMENT_OUTPUT=""
+  export MOCK_GRUB_ENVIRONMENT_OUTPUT
+  assert_success "inactive audited fallback counter" verify_persistent_default_safety
+
+  MOCK_GRUB_ENVIRONMENT_OUTPUT="saved_entry=000f913f1b8242fa95813308f6578355-6.12.0-211.7.3.el10_2.x86_64"
+  export MOCK_GRUB_ENVIRONMENT_OUTPUT
+  assert_success "digit-leading stable BLS saved entry" verify_persistent_default_safety
+
+  MOCK_GRUB_ENVIRONMENT_OUTPUT="saved_entry=1"
+  export MOCK_GRUB_ENVIRONMENT_OUTPUT
+  assert_failure "numeric saved entry" bash -c '
+    source "$1"
+    GRUB_CONFIG="$2"
+    GRUB_ENV="$3"
+    GRUB_EDITENV="$4"
+    MOCK_GRUB_ENVIRONMENT_OUTPUT=saved_entry=1
+    export MOCK_GRUB_ENVIRONMENT_OUTPUT
+    verify_persistent_default_safety
+  ' _ "$repo_root/omarchy-jump.sh" "$config" "$environment" "$editenv"
+
+  MOCK_GRUB_ENVIRONMENT_OUTPUT="boot_counter=1"
+  export MOCK_GRUB_ENVIRONMENT_OUTPUT
+  assert_failure "active fallback counter" bash -c '
+    source "$1"
+    GRUB_CONFIG="$2"
+    GRUB_ENV="$3"
+    GRUB_EDITENV="$4"
+    MOCK_GRUB_ENVIRONMENT_OUTPUT=boot_counter=1
+    export MOCK_GRUB_ENVIRONMENT_OUTPUT
+    verify_persistent_default_safety
+  ' _ "$repo_root/omarchy-jump.sh" "$config" "$environment" "$editenv"
+
+  MOCK_GRUB_ENVIRONMENT_OUTPUT=""
+  export MOCK_GRUB_ENVIRONMENT_OUTPUT
+  printf '%s\n' \
+    'set default="${saved_entry}"' \
+    '### BEGIN /etc/grub.d/08_fallback_counting ###' \
+    'insmod increment' \
+    'if [ -n "${boot_counter}" -a "${boot_success}" = "0" ]; then' \
+    '  set default=1' \
+    'fi' \
+    '### END /etc/grub.d/08_fallback_counting ###' >"$config"
+  assert_failure "truncated fallback counter block" bash -c '
+    source "$1"
+    GRUB_CONFIG="$2"
+    GRUB_ENV="$3"
+    GRUB_EDITENV="$4"
+    verify_persistent_default_safety
+  ' _ "$repo_root/omarchy-jump.sh" "$config" "$environment" "$editenv"
+
+  unset MOCK_GRUB_ENVIRONMENT_OUTPUT
+  rm -f -- "$config" "$environment" "$editenv"
+}
+
+test_option_parsing
+test_url_validation
+test_paths
+test_loopback_parser
+test_menu_rendering
+test_release_key
+test_secure_boot_state_reconciliation
+test_reserved_menu_id_detection
+test_vendor_grub_stub_parser
+test_grub_environment_contract
+test_persistent_default_safety
+
+printf '%d unit assertions passed\n' "$pass_count"

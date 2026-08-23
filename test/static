@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+cd "$repo_root"
+
+command -v shellcheck >/dev/null 2>&1 || {
+  printf 'missing test dependency: shellcheck\n' >&2
+  exit 1
+}
+command -v shfmt >/dev/null 2>&1 || {
+  printf 'missing test dependency: shfmt\n' >&2
+  exit 1
+}
+
+mapfile -t shell_files < <(find . \( -path './.git' -o -path './test-runs' \) -prune -o \
+  -type f \( -name '*.sh' -o -path './test/*' \) -print | sort)
+
+bash -n "${shell_files[@]}"
+shellcheck --external-sources "${shell_files[@]}"
+shfmt -d -i 2 -ci "${shell_files[@]}"
+
+git diff --check
+printf 'static checks passed\n'

@@ -1,0 +1,514 @@
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+export LC_ALL=C
+
+readonly PAYLOAD_MOUNT="/mnt/omarchy-jump-payload"
+readonly WORK_REPO="/root/omarchy-jump-under-test"
+readonly SERIAL_DEVICE="/dev/ttyS0"
+readonly PHASE_FILE="/var/lib/omarchy-jump-qemu-phase"
+readonly OFFICIAL_STAGE_LOG="/var/lib/omarchy-jump-qemu-official-stage.log"
+
+finish() {
+  local status=$?
+
+  if ((status == 0)); then
+    printf 'QEMU_RESULT:PASS\n'
+  else
+    printf 'QEMU_RESULT:FAIL:%s\n' "$status"
+  fi
+  sync
+  systemctl poweroff --no-block || true
+  sleep 3
+  exit "$status"
+}
+
+complete_oneshot_return() {
+  local result_prefix="$1"
+  local manifest=/var/lib/omarchy-jump/manifest
+  local grub_config=""
+  local grub_environment=""
+  local grub_editenv=""
+  local next_entry_value=""
+
+  test -f "$manifest"
+  grub_config="$(sed -n 's/^grub_config=//p' "$manifest")"
+  grub_environment="$(sed -n 's/^grub_environment=//p' "$manifest")"
+  if command -v grub-editenv >/dev/null 2>&1; then
+    grub_editenv=grub-editenv
+  else
+    grub_editenv=grub2-editenv
+  fi
+  test -f "$grub_config"
+  test -f "$grub_environment"
+  grep -Fq -- "--id 'omarchy-jump'" "$grub_config"
+  printf 'grubenv after one-shot return:\n'
+  "$grub_editenv" "$grub_environment" list || true
+  next_entry_value="$("$grub_editenv" "$grub_environment" list |
+    awk -F= '$1 == "next_entry" { sub(/^[^=]*=/, ""); print; exit }')"
+  if [[ -n "$next_entry_value" ]]; then
+    printf 'GRUB did not consume next_entry during the one-shot boot: %s\n' \
+      "$next_entry_value" >&2
+    return 1
+  fi
+
+  "$WORK_REPO/omarchy-jump.sh" --rollback
+  test ! -e /etc/grub.d/40_omarchy
+  test ! -e /var/lib/omarchy-jump/manifest
+  if grep -Fq -- "--id 'omarchy-jump'" "$grub_config"; then
+    printf 'managed menu ID remained after post-boot rollback\n' >&2
+    return 1
+  fi
+  rm -f -- "$PHASE_FILE"
+  sync -f /var/lib
+  printf 'QEMU_%s_RETURN:PASS\n' "$result_prefix"
+}
+
+exec > >(tee -a "$SERIAL_DEVICE") 2>&1
+trap finish EXIT
+
+printf 'QEMU_TEST_BEGIN:%s\n' "$(date --iso-8601=seconds)"
+expectation="$(cat /etc/omarchy-jump-qemu-expect)"
+oneshot_phase=""
+if [[ -f "$PHASE_FILE" ]]; then
+  oneshot_phase="$(<"$PHASE_FILE")"
+fi
+printf 'os-release:\n'
+sed -n '1,80p' /etc/os-release
+printf 'firmware:\n'
+test -d /sys/firmware/efi
+mountpoint -q /sys/firmware/efi/efivars || mount -t efivarfs efivarfs /sys/firmware/efi/efivars
+findmnt /sys/firmware/efi/efivars
+printf 'mokutil Secure Boot probe:\n'
+mokutil --sb-state || true
+secure_variable=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
+setup_variable=/sys/firmware/efi/efivars/SetupMode-8be4df61-93ca-11d2-aa0d-00e098032b8c
+secure_byte=""
+setup_byte=""
+if [[ -r "$secure_variable" ]]; then
+  secure_byte="$(od -An -t u1 -j 4 -N 1 -- "$secure_variable" | tr -d '[:space:]')"
+fi
+if [[ -r "$setup_variable" ]]; then
+  setup_byte="$(od -An -t u1 -j 4 -N 1 -- "$setup_variable" | tr -d '[:space:]')"
+fi
+printf 'UEFI SecureBoot=%s SetupMode=%s\n' "${secure_byte:-missing}" "${setup_byte:-missing}"
+if [[ "$expectation" == "secureboot-reject" ]]; then
+  [[ "$setup_byte" == 0 ]]
+  [[ "$secure_byte" == 1 ]]
+else
+  [[ "$setup_byte" == 1 ]]
+  [[ -z "$secure_byte" || "$secure_byte" == 0 ]]
+fi
+firmware_output="$(efibootmgr -v)"
+printf '%s\n' "$firmware_output"
+guest_name="$(cat /etc/omarchy-jump-qemu-name)"
+boot_current="$(awk '/^BootCurrent:/ { print $2; exit }' <<<"$firmware_output")"
+test -n "$boot_current"
+awk -v current="$boot_current" -v label="omarchy-jump-$guest_name" \
+  '$1 ~ ("^Boot" current "[*]?") && index($0, label) { found=1 } END { exit !found }' <<<"$firmware_output"
+printf 'storage:\n'
+lsblk --fs
+findmnt -R /boot || true
+findmnt /
+printf 'EFI vendor GRUB stubs:\n'
+while IFS= read -r efi_stub; do
+  printf '%s\n' "--- $efi_stub"
+  nl -ba "$efi_stub"
+done < <(find /boot/efi/EFI -mindepth 2 -maxdepth 2 -type f -iname grub.cfg | sort)
+printf 'grub packages:\n'
+if command -v dpkg-query >/dev/null 2>&1; then
+  dpkg-query -W 'grub*' 'shim*' 2>/dev/null || true
+else
+  rpm -qa | sort | grep -E '^(grub|shim|efibootmgr)' || true
+fi
+
+mkdir -p "$PAYLOAD_MOUNT"
+mount -L OMARCHY_PAYLOAD "$PAYLOAD_MOUNT"
+rm -rf -- "$WORK_REPO"
+payload_repo="$PAYLOAD_MOUNT/repo"
+if [[ "$expectation" == "official-oneshot-pass" ]]; then
+  payload_repo="$PAYLOAD_MOUNT/repo-official"
+fi
+test -d "$payload_repo"
+cp -a "$payload_repo" "$WORK_REPO"
+chmod 0755 "$WORK_REPO/omarchy-jump.sh"
+
+fixture="$PAYLOAD_MOUNT/fixture/omarchy-test.iso"
+signature="$PAYLOAD_MOUNT/fixture/omarchy-test.iso.sig"
+release_key="$PAYLOAD_MOUNT/fixture/test-release.asc"
+release_fingerprint="$(tr -d '[:space:]' <"$PAYLOAD_MOUNT/fixture/test-release.fingerprint")"
+
+if [[ "$expectation" == "official-oneshot-pass" ]]; then
+  grep -Fq '40DFB630FF42BCFFB047046CF0134EE680CAC571' \
+    "$WORK_REPO/omarchy-jump.sh"
+else
+  grep -Fq "$release_fingerprint" "$WORK_REPO/omarchy-jump.sh"
+  cmp -s "$release_key" "$WORK_REPO/keys/omarchy-release.asc"
+fi
+
+preserve_oneshot_state=0
+if [[ "$expectation" == "oneshot-pass" && "$oneshot_phase" == "awaiting-live-return" ]]; then
+  preserve_oneshot_state=1
+elif [[ "$expectation" == "official-oneshot-pass" && "$oneshot_phase" == "awaiting-official-return" ]]; then
+  preserve_oneshot_state=1
+fi
+if ((preserve_oneshot_state == 0)); then
+  rm -f /etc/grub.d/40_omarchy
+  rm -rf /var/lib/omarchy-jump
+  rm -f -- "$OFFICIAL_STAGE_LOG"
+fi
+printf 'GRUB environment contract excerpt:\n'
+if [[ -f /boot/grub/grub.cfg ]]; then
+  grep -n -C 12 -E 'load_env|save_env|next_entry|env_block' /boot/grub/grub.cfg || true
+elif [[ -f /boot/grub2/grub.cfg ]]; then
+  grep -n -C 12 -E 'load_env|save_env|next_entry|env_block' /boot/grub2/grub.cfg || true
+fi
+
+if [[ "$expectation" == "secureboot-reject" ]]; then
+  if [[ -f /boot/grub/grub.cfg && -f /boot/grub/grubenv ]]; then
+    grub_config=/boot/grub/grub.cfg
+    grub_environment=/boot/grub/grubenv
+    grub_editenv=grub-editenv
+  else
+    grub_config=/boot/grub2/grub.cfg
+    grub_environment=/boot/grub2/grubenv
+    grub_editenv=grub2-editenv
+  fi
+  test -f "$grub_config"
+  test -f "$grub_environment"
+  boot_state_before="$(sha256sum "$grub_config" "$grub_environment")"
+  esp_state_before="$(find /boot/efi/EFI -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)"
+
+  for mode in grub usb; do
+    test ! -e /var/lib/omarchy-jump
+    test ! -e /etc/grub.d/40_omarchy
+    set +e
+    if [[ "$mode" == grub ]]; then
+      "$WORK_REPO/omarchy-jump.sh" --iso "$fixture" --signature "$signature" --no-reboot \
+        2>&1 | tee "/tmp/omarchy-jump-secureboot-$mode.log"
+    else
+      "$WORK_REPO/omarchy-jump.sh" --iso "$fixture" --signature "$signature" \
+        --usb /dev/disk/by-id/usb-qemu-secureboot-test \
+        2>&1 | tee "/tmp/omarchy-jump-secureboot-$mode.log"
+    fi
+    status=${PIPESTATUS[0]}
+    set -e
+    ((status != 0))
+    grep -Fq 'Secure Boot is enabled, but the current official Omarchy ISO boot chain is unsigned.' \
+      "/tmp/omarchy-jump-secureboot-$mode.log"
+    test ! -e /var/lib/omarchy-jump
+    test ! -e /etc/grub.d/40_omarchy
+    test "$(sha256sum "$grub_config" "$grub_environment")" = "$boot_state_before"
+    test "$(find /boot/efi/EFI -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)" = "$esp_state_before"
+    if "$grub_editenv" "$grub_environment" list | grep -Fqx 'next_entry=omarchy-jump'; then
+      printf 'unexpected Omarchy next_entry after Secure Boot rejection\n' >&2
+      exit 1
+    fi
+  done
+  printf 'QEMU_SECURE_BOOT_REJECTION:PASS\n'
+  exit 0
+fi
+
+if [[ "$expectation" == "usb-pass" ]]; then
+  usb_path=""
+  for candidate in /dev/disk/by-id/usb-*; do
+    [[ "$candidate" != *-part[0-9]* ]] || continue
+    candidate_device="$(readlink -f -- "$candidate")"
+    candidate_properties="$(udevadm info --query=property --name "$candidate_device" 2>/dev/null || true)"
+    if grep -Fqx 'ID_SERIAL_SHORT=OMARCHYJUMPTEST' <<<"$candidate_properties"; then
+      usb_path="$candidate"
+      usb_device="$candidate_device"
+      break
+    fi
+  done
+  test -n "$usb_path"
+  test "$(lsblk -dn -o TRAN -- "$usb_device")" = usb
+  test "$(lsblk -dn -o RM -- "$usb_device")" = 1
+  test "$(lsblk -dn -o TYPE -- "$usb_device")" = disk
+  test -z "$(wipefs --no-act --noheadings --output TYPE -- "$usb_device")"
+
+  if [[ -f /boot/grub/grub.cfg && -f /boot/grub/grubenv ]]; then
+    grub_config=/boot/grub/grub.cfg
+    grub_environment=/boot/grub/grubenv
+    grub_editenv=grub-editenv
+  else
+    grub_config=/boot/grub2/grub.cfg
+    grub_environment=/boot/grub2/grubenv
+    grub_editenv=grub2-editenv
+  fi
+  boot_state_before="$(sha256sum "$grub_config" "$grub_environment")"
+
+  expect_usb_rejection() {
+    local label="$1"
+    local target="$2"
+    local expected_message="$3"
+    local canonical=""
+    local device_before=""
+    local device_after=""
+    local status=0
+
+    canonical="$(readlink -f -- "$target")"
+    device_before="$(head -c 4194304 -- "$canonical" | sha256sum | awk '{ print $1 }')"
+    set +e
+    "$WORK_REPO/omarchy-jump.sh" --iso "$fixture" --signature "$signature" --usb "$target" \
+      2>&1 | tee "/tmp/omarchy-jump-usb-reject-$label.log"
+    status=${PIPESTATUS[0]}
+    set -e
+    ((status != 0))
+    grep -Fq "$expected_message" "/tmp/omarchy-jump-usb-reject-$label.log"
+    device_after="$(head -c 4194304 -- "$canonical" | sha256sum | awk '{ print $1 }')"
+    [[ "$device_after" == "$device_before" ]]
+    test ! -e /etc/grub.d/40_omarchy
+    if "$grub_editenv" "$grub_environment" list | grep -Fqx 'next_entry=omarchy-jump'; then
+      printf 'unexpected Omarchy next_entry after USB rejection: %s\n' "$label" >&2
+      return 1
+    fi
+    printf 'QEMU_USB_REJECTION:%s:PASS\n' "$label"
+  }
+
+  root_alias=/dev/disk/by-id/usb-omarchy-jump-root-disk-test
+  ln -s /dev/vda "$root_alias"
+  expect_usb_rejection non_usb_root "$root_alias" 'refusing non-USB or non-removable target: /dev/vda'
+  rm -f -- "$root_alias"
+
+  mkfs.ext4 -F -q "$usb_device"
+  mount_directory="$(mktemp -d)"
+  mount "$usb_device" "$mount_directory"
+  expect_usb_rejection mounted "$usb_path" 'USB target or one of its partitions is mounted; unmount it first'
+  umount "$mount_directory"
+  rmdir "$mount_directory"
+  expect_usb_rejection nonempty "$usb_path" "USB target is not empty ($usb_device contains ext4)"
+  wipefs --all --force "$usb_device"
+
+  mkswap --force "$usb_device" >/dev/null
+  swapon "$usb_device"
+  expect_usb_rejection active_swap "$usb_path" 'USB target contains active swap; disable it first'
+  swapoff "$usb_device"
+  wipefs --all --force "$usb_device"
+  dd if=/dev/zero of="$usb_device" bs=1M count=4 conv=fsync status=none
+  udevadm trigger --action=change "$usb_device"
+  udevadm settle
+  test -z "$(wipefs --no-act --noheadings --output TYPE -- "$usb_device")"
+
+  usb_command="$WORK_REPO/omarchy-jump.sh --iso $fixture --signature $signature --usb $usb_path"
+  set +e
+  printf 'WIPE %s\n' "$usb_device" |
+    script --quiet --return --command "$usb_command" /dev/null |
+    tee /tmp/omarchy-jump-usb.log
+  status=${PIPESTATUS[1]}
+  set -e
+  ((status == 0))
+  grep -Fq 'verified  USB bytes match SHA-256' /tmp/omarchy-jump-usb.log
+  test ! -e /etc/grub.d/40_omarchy
+  test "$(sha256sum "$grub_config" "$grub_environment")" = "$boot_state_before"
+  if "$grub_editenv" "$grub_environment" list | grep -Fqx 'next_entry=omarchy-jump'; then
+    printf 'unexpected Omarchy next_entry after USB write\n' >&2
+    exit 1
+  fi
+  printf 'QEMU_USB_DEVICE:%s:%s\n' "$usb_path" "$usb_device"
+  printf 'QEMU_USB_WRITE:PASS\n'
+  exit 0
+fi
+
+if [[ "$expectation" == "official-oneshot-pass" ]]; then
+  if [[ "$oneshot_phase" == "awaiting-official-return" ]]; then
+    test -s "$OFFICIAL_STAGE_LOG"
+    printf 'official launcher stage log from the preceding boot:\n'
+    sed -n '1,400p' "$OFFICIAL_STAGE_LOG"
+    complete_oneshot_return OFFICIAL
+    rm -f -- "$OFFICIAL_STAGE_LOG"
+    sync -f /var/lib
+    exit 0
+  fi
+  [[ -z "$oneshot_phase" ]] || {
+    printf 'unexpected official one-shot QEMU phase: %s\n' "$oneshot_phase" >&2
+    exit 1
+  }
+
+  official_mount=/mnt/omarchy-official
+  mkdir -p "$official_mount"
+  mount -t 9p -o trans=virtio,version=9p2000.L,ro,nodev,nosuid,noexec \
+    omarchy_official "$official_mount"
+  official_iso="$official_mount/omarchy-4.0.0.iso"
+  official_signature="$official_mount/omarchy-4.0.0.iso.sig"
+  test -f "$official_iso"
+  test -f "$official_signature"
+
+  phase_temp="$(mktemp /var/lib/.omarchy-jump-qemu-phase.XXXXXX)"
+  printf 'awaiting-official-return\n' >"$phase_temp"
+  chmod 0600 "$phase_temp"
+  mv -fT -- "$phase_temp" "$PHASE_FILE"
+  sync -f "$PHASE_FILE"
+  sync -f /var/lib
+  printf 'QEMU_OFFICIAL_ARMING:%s\n' \
+    "$(sha256sum "$official_iso" | awk '{ print $1 }')" | tee "$OFFICIAL_STAGE_LOG"
+
+  trap - EXIT
+  set +e
+  "$WORK_REPO/omarchy-jump.sh" --iso "$official_iso" \
+    --signature "$official_signature" --yes 2>&1 | tee -a "$OFFICIAL_STAGE_LOG"
+  status=${PIPESTATUS[0]}
+  set -e
+  sync -f "$OFFICIAL_STAGE_LOG"
+  if ((status != 0)); then
+    trap finish EXIT
+    exit "$status"
+  fi
+  printf 'QEMU_OFFICIAL_REBOOT_REQUESTED\n'
+  sync
+  sleep 180
+  trap finish EXIT
+  printf 'official reboot request did not stop the first-phase guest service\n' >&2
+  exit 1
+fi
+
+if [[ "$expectation" == "oneshot-pass" ]]; then
+  if [[ "$oneshot_phase" == "awaiting-live-return" ]]; then
+    complete_oneshot_return ONESHOT
+    exit 0
+  fi
+  [[ -z "$oneshot_phase" ]] || {
+    printf 'unexpected one-shot QEMU phase: %s\n' "$oneshot_phase" >&2
+    exit 1
+  }
+
+  boot_work=/root/omarchy-jump-boot-fixture
+  boot_tree="$boot_work/tree"
+  initramfs_tree="$boot_work/initramfs"
+  boot_iso="$boot_work/omarchy-boot-test.iso"
+  boot_signature="$boot_iso.sig"
+  test_gnupg="$boot_work/gnupg"
+  rm -rf -- "$boot_work"
+  mkdir -p "$boot_tree/boot/grub" "$boot_tree/arch/boot/x86_64" \
+    "$boot_tree/arch/x86_64" "$initramfs_tree/bin" "$initramfs_tree/dev" \
+    "$initramfs_tree/proc" "$initramfs_tree/sys"
+  kernel="$(find /boot -maxdepth 1 -type f -name 'vmlinuz-*' -print | sort -V | tail -n 1)"
+  test -r "$kernel"
+  cp -- "$kernel" "$boot_tree/arch/boot/x86_64/vmlinuz-linux-t2"
+  install -m 0755 /usr/bin/busybox "$initramfs_tree/bin/busybox"
+  cat >"$initramfs_tree/init" <<'INIT'
+#!/bin/busybox sh
+/bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+exec </dev/console >/dev/console 2>&1
+echo QEMU_ONESHOT_FIXTURE_BOOTED
+/bin/busybox sync
+/bin/busybox sleep 2
+/bin/busybox reboot -f
+while true; do /bin/busybox sleep 60; done
+INIT
+  chmod 0755 "$initramfs_tree/init"
+  (
+    cd "$initramfs_tree"
+    find . -print0 | cpio --null --create --format=newc 2>/dev/null | gzip -9
+  ) >"$boot_tree/arch/boot/x86_64/initramfs-linux-t2.img"
+  dd if=/dev/zero of="$boot_tree/arch/x86_64/airootfs.sfs" bs=1M count=1 status=none
+  printf '%s\n' \
+    'menuentry "Omarchy boot fixture" --class arch --id '\''archlinux'\'' {' \
+    '  linux /arch/boot/x86_64/vmlinuz-linux-t2 archisobasedir=arch console=ttyS0,115200n8 rdinit=/init panic=-1 quiet' \
+    '  initrd /arch/boot/x86_64/initramfs-linux-t2.img' \
+    '}' >"$boot_tree/boot/grub/loopback.cfg"
+  xorriso -as mkisofs -quiet -R -J -V OMARCHY_BOOT_TEST -o "$boot_iso" "$boot_tree"
+  cp -a -- "$PAYLOAD_MOUNT/fixture/gnupg" "$test_gnupg"
+  chmod 0700 "$test_gnupg"
+  gpg --batch --homedir "$test_gnupg" --yes --pinentry-mode loopback --passphrase '' \
+    --local-user "$release_fingerprint" --output "$boot_signature" --detach-sign "$boot_iso"
+
+  phase_temp="$(mktemp /var/lib/.omarchy-jump-qemu-phase.XXXXXX)"
+  printf 'awaiting-live-return\n' >"$phase_temp"
+  chmod 0600 "$phase_temp"
+  mv -fT -- "$phase_temp" "$PHASE_FILE"
+  sync -f "$PHASE_FILE"
+  sync -f /var/lib
+  printf 'QEMU_ONESHOT_ARMING:%s\n' "$(sha256sum "$boot_iso" | awk '{ print $1 }')"
+
+  trap - EXIT
+  set +e
+  "$WORK_REPO/omarchy-jump.sh" --iso "$boot_iso" --signature "$boot_signature" --yes
+  status=$?
+  set -e
+  if ((status != 0)); then
+    trap finish EXIT
+    exit "$status"
+  fi
+  printf 'QEMU_ONESHOT_REBOOT_REQUESTED\n'
+  sync
+  sleep 180
+  trap finish EXIT
+  printf 'reboot request did not stop the first-phase guest service\n' >&2
+  exit 1
+fi
+
+if [[ "$expectation" == "reject" ]]; then
+  set +e
+  "$WORK_REPO/omarchy-jump.sh" --iso "$fixture" --signature "$signature" --no-reboot 2>&1 | tee /tmp/omarchy-jump-output.log
+  status=${PIPESTATUS[0]}
+  set -e
+  ((status != 0))
+  case "$guest_name" in
+    fedora)
+      grep -Fq 'GRUB cannot safely clear a one-shot entry on btrfs' /tmp/omarchy-jump-output.log
+      test "$(findmnt -n -o FSTYPE --target /boot/grub2/grubenv)" = btrfs
+      ;;
+    rocky)
+      grep -Fq 'GRUB cannot safely clear a one-shot entry on xfs' /tmp/omarchy-jump-output.log
+      test "$(findmnt -n -o FSTYPE --target /boot/grub2/grubenv)" = xfs
+      ;;
+    *)
+      printf 'no exact expected-rejection contract for %s\n' "$guest_name" >&2
+      exit 1
+      ;;
+  esac
+  test ! -e /etc/grub.d/40_omarchy
+  if command -v grub-editenv >/dev/null 2>&1; then
+    if grub-editenv list 2>/dev/null | grep -Fq 'next_entry=omarchy-jump'; then
+      printf 'unexpected Omarchy next_entry after rejection\n' >&2
+      exit 1
+    fi
+  elif command -v grub2-editenv >/dev/null 2>&1; then
+    if grub2-editenv list 2>/dev/null | grep -Fq 'next_entry=omarchy-jump'; then
+      printf 'unexpected Omarchy next_entry after rejection\n' >&2
+      exit 1
+    fi
+  fi
+  printf 'QEMU_EXPECTED_REJECTION:PASS\n'
+  exit 0
+fi
+
+"$WORK_REPO/omarchy-jump.sh" --iso "$fixture" --signature "$signature" --no-reboot
+
+manifest=/var/lib/omarchy-jump/manifest
+test -f "$manifest"
+grub_config="$(sed -n 's/^grub_config=//p' "$manifest")"
+grub_environment="$(sed -n 's/^grub_environment=//p' "$manifest")"
+test -f "$grub_config"
+test -f "$grub_environment"
+grep -Fq -- "--id 'omarchy-jump'" "$grub_config"
+
+if command -v grub-editenv >/dev/null 2>&1; then
+  grub_editenv=grub-editenv
+else
+  grub_editenv=grub2-editenv
+fi
+
+printf 'grubenv before arm:\n'
+"$grub_editenv" "$grub_environment" list || true
+"$grub_editenv" "$grub_environment" set next_entry=omarchy-jump
+"$grub_editenv" "$grub_environment" list | tee /tmp/grubenv-armed
+grep -Fqx 'next_entry=omarchy-jump' /tmp/grubenv-armed
+"$grub_editenv" "$grub_environment" unset next_entry
+if "$grub_editenv" "$grub_environment" list | grep -Eq '^next_entry='; then
+  printf 'next_entry did not clear\n' >&2
+  exit 1
+fi
+
+"$WORK_REPO/omarchy-jump.sh" --rollback
+test ! -e /etc/grub.d/40_omarchy
+if grep -Fq -- "--id 'omarchy-jump'" "$grub_config"; then
+  printf 'managed menu ID remained after rollback\n' >&2
+  exit 1
+fi
+if "$grub_editenv" "$grub_environment" list | grep -Fqx 'next_entry=omarchy-jump'; then
+  printf 'managed next_entry remained after rollback\n' >&2
+  exit 1
+fi
+printf 'QEMU_STAGE_ARM_ROLLBACK:PASS\n'

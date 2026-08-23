@@ -1,434 +1,2960 @@
 #!/usr/bin/env bash
-# omarchy-jump.sh
-# Boot the Omarchy installer from a running Linux system (no USB).
-# Works on Ubuntu, Debian, and Fedora-family (Fedora, RHEL, Rocky, Alma).
-# Requires >6 GiB RAM so the live image can copy to RAM (copytoram=y).
-# Without that, installing onto the same disk the ISO lives on fails
-# with: umount -R /run/archiso
+# Boot the official Omarchy ISO once from an existing GRUB 2 installation.
 #
-# DESTRUCTIVE. This only boots the installer, but Omarchy's default
-# full-disk option permanently erases the selected drive — this OS,
-# all files, dual-boot partitions, and the recovery of this script.
-# There is no undo. Back up first. Do not run this on a machine you
-# are not willing to wipe.
-#
-# The installer is a ONE-TIME next-boot only (grub-reboot / grub2-reboot).
-# The default GRUB entry is never changed. If the installer fails, you
-# power off, or you reboot without installing, the next boot is this OS.
-# Re-running the script is safe. Use --rollback to drop the menu entry.
-#
-# Usage:
-#   sudo ./omarchy-jump.sh
-#   sudo ./omarchy-jump.sh --iso /path/to/omarchy-4.0.0.iso
-#   sudo ./omarchy-jump.sh --url https://iso.omarchy.org/omarchy-4.0.0.iso
-#   sudo ./omarchy-jump.sh --no-reboot
-#   sudo ./omarchy-jump.sh --rollback  # cancel one-shot + remove GRUB entry
-#   sudo ./omarchy-jump.sh -y          # skip the final confirmation
-#                                     # (warnings still print)
-set -euo pipefail
+# This program changes GRUB, but it does not partition or format disks. The
+# Omarchy installer can erase a selected disk after the reboot. Read README.md
+# and make a tested backup before continuing.
 
-MIN_RAM_KIB=$((6 * 1024 * 1024))   # 6 GiB
-DEFAULT_URL="https://iso.omarchy.org/omarchy-4.0.0.iso"
-GRUB_SCRIPT="/etc/grub.d/40_omarchy"
-MENU_TITLE="Omarchy installer"
-ISO_URL="$DEFAULT_URL"
-ISO_PATH=""
+set -Eeuo pipefail
+IFS=$'\n\t'
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+umask 022
+
+readonly PROGRAM="${0##*/}"
+readonly PROGRAM_VERSION="0.2.0"
+readonly ENTRY_ID="omarchy-jump"
+readonly MENU_TITLE="Omarchy installer (one time)"
+readonly DEFAULT_ISO_URL="https://iso.omarchy.org/omarchy-4.0.0.iso"
+readonly OFFICIAL_RELEASE_FINGERPRINT="40DFB630FF42BCFFB047046CF0134EE680CAC571"
+readonly MAX_ISO_BYTES=17179869184
+readonly MAX_SIGNATURE_BYTES=1048576
+readonly STAGING_RESERVE_BYTES=536870912
+readonly STAGING_OVERHEAD_BYTES=16777216
+readonly STATE_DIR="/var/lib/omarchy-jump"
+readonly IMAGE_DIR="$STATE_DIR/images"
+readonly GRUB_SCRIPT="/etc/grub.d/40_omarchy"
+readonly LEGACY_MARKER='menuentry "Omarchy installer"'
+readonly MANAGED_MARKER="# Managed by omarchy-jump. DO NOT EDIT."
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+RELEASE_KEY="$SCRIPT_DIR/keys/omarchy-release.asc"
+RELEASE_FINGERPRINT="$OFFICIAL_RELEASE_FINGERPRINT"
+
+ISO_SOURCE=""
+ISO_URL="$DEFAULT_ISO_URL"
+SIGNATURE_SOURCE=""
+SIGNATURE_URL="${DEFAULT_ISO_URL}.sig"
+ISO_OPTION_SET=0
+URL_OPTION_SET=0
+SIGNATURE_OPTION_SET=0
+SIGNATURE_URL_OPTION_SET=0
 REBOOT=1
 ASSUME_YES=0
 DO_ROLLBACK=0
+USB_DEVICE=""
+USB_MODE=0
+NO_REBOOT_OPTION_SET=0
 
-# filled by detect_distro / detect_grub
-OS_NAME=""
+OS_NAME="unknown Linux"
 OS_ID=""
-OS_LIKE=""
-OS_FAMILY=""          # debian | fedora
+BOOT_MODE=""
+GRUB_PREFIX=""
 GRUB_MKCONFIG=""
-GRUB_REBOOT=""
-GRUB_CFG=""
+GRUB_EDITENV=""
+GRUB_PROBE=""
+GRUB_SCRIPT_CHECK=""
+GRUB_CONFIG=""
+GRUB_ENV=""
 
-usage() {
-  sed -n '2,26p' "$0" | sed 's/^# \?//'
-  exit "${1:-0}"
+STAGED_ISO=""
+ISO_SHA256=""
+ISO_MOUNT=""
+KERNEL_PATH=""
+INITRD_PATHS=()
+ISO_KERNEL_ARGS=()
+ROOT_IMAGE_BYTES=0
+GRUB_FS_MODULE=""
+GRUB_PARTMAP_MODULE=""
+GRUB_FS_UUID=""
+GRUB_ISO_PATH=""
+INITRAMFS_ISO_PATH=""
+INITRAMFS_IMG_FLAGS=""
+
+TEMP_PATHS=()
+USB_WRITE_STARTED=0
+USB_WRITE_COMPLETE=0
+VERIFIED_USB_DEVICE=""
+ACTIVE_BOOT_DISK=""
+ACTIVE_ESP_PARTITION=""
+ACTIVE_LOADER_RELATIVE=""
+ACTIVE_UEFI_ENTRY=""
+ONESHOT_ARMED=0
+REBOOT_ACCEPTED=0
+PENDING_TRANSACTION_SIGNAL=0
+STAGING_RESERVE_FILE=""
+GRUB_ENV_CONTROL_STATE_SAFE=0
+
+log() {
+  printf '==> %s\n' "$*"
 }
 
-log()  { printf '==> %s\n' "$*"; }
-warn() { printf 'WARNING: %s\n' "$*" >&2; }
-die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+warn() {
+  printf 'WARNING: %s\n' "$*" >&2
+}
+
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<EOF
+Usage:
+  sudo ./$PROGRAM [OPTIONS]
+  sudo ./$PROGRAM --rollback
+
+Boot the signed official Omarchy ISO once from an active GRUB 2 host.
+
+Options:
+  --iso PATH             Use a local ISO (requires PATH.sig or --signature)
+  --signature PATH       Detached signature for --iso
+  --url HTTPS_URL        Download an official ISO
+  --signature-url URL    Detached signature URL (defaults to ISO_URL.sig)
+  --usb DEVICE           Write verified ISO to this whole removable USB disk
+  --no-reboot            Verify and stage the entry without arming or rebooting
+  --rollback             Cancel this program's one-shot and remove its entry
+  -y, --yes              Skip the final ERASE prompt
+  -h, --help             Show this help
+  --version              Show the program version
+
+The Omarchy installer can permanently erase a selected disk. This launcher
+does not resize partitions and does not make dual boot safe automatically.
+EOF
+}
 
 print_destruction_warning() {
+  if ((USB_MODE == 1)); then
+    cat <<'EOF' >&2
+
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+  DESTRUCTIVE USB WRITE AND INSTALLER AHEAD
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+
+  This launcher will raw-write the explicitly selected empty USB disk
+  after a separate device-specific WIPE confirmation. That write has
+  no rollback. It will not select or erase an internal disk itself.
+
+  After booting the USB, the Omarchy installer can permanently erase
+  whichever installation disk you select. Back up first and verify
+  the backup before continuing.
+
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+
+EOF
+    return 0
+  fi
+
   cat <<'EOF' >&2
 
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-  DESTRUCTIVE ACTION
+  DESTRUCTIVE INSTALLER AHEAD
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
-  This script reboots into the Omarchy installer.
+  This launcher only stages a one-time boot. It does not erase data.
 
-  Omarchy's default "full disk" install WILL ERASE the drive
-  you select: the current OS, all user files, and all partitions.
-  That cannot be undone.
+  Inside the Omarchy installer, a full-disk install permanently erases
+  the selected drive: its operating systems, files, and partitions.
+  Back up first and verify the backup before continuing.
 
-  Dual-boot only works if you already have free unallocated
-  space. This script does not shrink or preserve your OS.
-
-  Back up anything you care about before continuing.
-  Disable Secure Boot and TPM in firmware first.
+  A free-space install requires UEFI and existing unallocated space.
+  This launcher never shrinks or protects your current partitions.
 
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 EOF
 }
-need() { command -v "$1" >/dev/null 2>&1 || die "missing command: $1"; }
-have() { command -v "$1" >/dev/null 2>&1; }
 
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --iso)        ISO_PATH="${2:-}"; shift 2 ;;
-    --iso=*)      ISO_PATH="${1#*=}"; shift ;;
-    --url)        ISO_URL="${2:-}"; shift 2 ;;
-    --url=*)      ISO_URL="${1#*=}"; shift ;;
-    --no-reboot)     REBOOT=0; shift ;;
-    --rollback)      DO_ROLLBACK=1; shift ;;
-    -y|--yes)        ASSUME_YES=1; shift ;;
-    -h|--help)       usage 0 ;;
-    *)               die "unknown option: $1 (try --help)" ;;
-  esac
-done
+need() {
+  command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
+}
 
-[[ ${EUID:-$(id -u)} -eq 0 ]] || die "run as root: sudo $0"
+have() {
+  command -v "$1" >/dev/null 2>&1
+}
 
-detect_distro() {
-  if [[ -r /etc/os-release ]]; then
-    # shellcheck disable=SC1091
-    . /etc/os-release
-    OS_NAME="${PRETTY_NAME:-${NAME:-unknown}}"
-    OS_ID="${ID:-}"
-    OS_LIKE="${ID_LIKE:-}"
-  else
-    OS_NAME="unknown"
-    OS_ID=""
-    OS_LIKE=""
+require_option_value() {
+  local option="$1"
+  local value="${2-}"
+
+  [[ -n "$value" && "$value" != -* ]] || die "$option requires a value"
+}
+
+parse_options() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --iso)
+        require_option_value "$1" "${2-}"
+        ISO_SOURCE="$2"
+        ISO_OPTION_SET=1
+        shift 2
+        ;;
+      --iso=*)
+        ISO_SOURCE="${1#*=}"
+        [[ -n "$ISO_SOURCE" ]] || die "--iso requires a value"
+        ISO_OPTION_SET=1
+        shift
+        ;;
+      --signature)
+        require_option_value "$1" "${2-}"
+        SIGNATURE_SOURCE="$2"
+        SIGNATURE_OPTION_SET=1
+        shift 2
+        ;;
+      --signature=*)
+        SIGNATURE_SOURCE="${1#*=}"
+        [[ -n "$SIGNATURE_SOURCE" ]] || die "--signature requires a value"
+        SIGNATURE_OPTION_SET=1
+        shift
+        ;;
+      --url)
+        require_option_value "$1" "${2-}"
+        ISO_URL="$2"
+        if ((SIGNATURE_URL_OPTION_SET == 0)); then
+          SIGNATURE_URL="${2}.sig"
+        fi
+        URL_OPTION_SET=1
+        shift 2
+        ;;
+      --url=*)
+        ISO_URL="${1#*=}"
+        [[ -n "$ISO_URL" ]] || die "--url requires a value"
+        if ((SIGNATURE_URL_OPTION_SET == 0)); then
+          SIGNATURE_URL="${ISO_URL}.sig"
+        fi
+        URL_OPTION_SET=1
+        shift
+        ;;
+      --signature-url)
+        require_option_value "$1" "${2-}"
+        SIGNATURE_URL="$2"
+        SIGNATURE_URL_OPTION_SET=1
+        shift 2
+        ;;
+      --signature-url=*)
+        SIGNATURE_URL="${1#*=}"
+        [[ -n "$SIGNATURE_URL" ]] || die "--signature-url requires a value"
+        SIGNATURE_URL_OPTION_SET=1
+        shift
+        ;;
+      --usb)
+        require_option_value "$1" "${2-}"
+        USB_DEVICE="$2"
+        USB_MODE=1
+        shift 2
+        ;;
+      --usb=*)
+        USB_DEVICE="${1#*=}"
+        [[ -n "$USB_DEVICE" ]] || die "--usb requires a value"
+        USB_MODE=1
+        shift
+        ;;
+      --no-reboot)
+        REBOOT=0
+        NO_REBOOT_OPTION_SET=1
+        shift
+        ;;
+      --rollback)
+        DO_ROLLBACK=1
+        shift
+        ;;
+      -y | --yes)
+        ASSUME_YES=1
+        shift
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --version)
+        printf '%s %s\n' "$PROGRAM" "$PROGRAM_VERSION"
+        exit 0
+        ;;
+      *)
+        die "unknown option: $1 (try --help)"
+        ;;
+    esac
+  done
+
+  ((ISO_OPTION_SET + URL_OPTION_SET <= 1)) || die "use either --iso or --url, not both"
+  ((SIGNATURE_OPTION_SET == 0 || ISO_OPTION_SET == 1)) || die "--signature requires --iso"
+  ((SIGNATURE_URL_OPTION_SET == 0 || ISO_OPTION_SET == 0)) || die "--signature-url cannot be used with --iso"
+  ((USB_MODE == 0 || NO_REBOOT_OPTION_SET == 0)) || die "--no-reboot is not meaningful with --usb"
+  if ((USB_MODE == 1 && ASSUME_YES == 1)); then
+    die "--yes cannot bypass the production USB erase confirmation"
   fi
 
-  local blob=" $OS_ID $OS_LIKE "
-  if [[ "$blob" == *" debian "* || "$blob" == *" ubuntu "* ]]; then
-    OS_FAMILY=debian
-  elif [[ "$blob" == *" fedora "* || "$blob" == *" rhel "* || "$blob" == *" centos "* ]]; then
-    OS_FAMILY=fedora
-  else
-    case "$OS_ID" in
-      debian|ubuntu|linuxmint|pop|elementary|raspbian|zorin|kali|mx|devuan)
-        OS_FAMILY=debian ;;
-      fedora|rhel|centos|rocky|almalinux|ol|nobara|bazzite|amzn)
-        OS_FAMILY=fedora ;;
-      *)
-        OS_FAMILY="" ;;
-    esac
+  if ((DO_ROLLBACK == 1)); then
+    ((ISO_OPTION_SET + URL_OPTION_SET + SIGNATURE_OPTION_SET + SIGNATURE_URL_OPTION_SET + USB_MODE == 0)) ||
+      die "--rollback cannot be combined with ISO options"
+    ((REBOOT == 1 && ASSUME_YES == 0)) || die "--rollback cannot be combined with reboot options"
   fi
 }
 
-# Prefer the native GRUB tools for the family; fall back to whatever exists.
-detect_grub() {
-  local dest=""
+cleanup() {
+  local exit_status=$?
+  local current=""
+  local environment_output=""
+  local environment_status=0
+  local unset_status=0
+  local sync_status=0
+  local path
 
-  if [[ "$OS_FAMILY" == fedora ]] || have grub2-mkconfig; then
-    OS_FAMILY="${OS_FAMILY:-fedora}"
-    have grub2-mkconfig || die "Fedora-family system but grub2-mkconfig is missing (install grub2-tools)"
-    have grub2-reboot   || die "Fedora-family system but grub2-reboot is missing (install grub2-tools)"
-    GRUB_MKCONFIG=grub2-mkconfig
-    GRUB_REBOOT=grub2-reboot
-    if [[ -L /etc/grub2-efi.cfg ]]; then
-      dest="$(readlink -f /etc/grub2-efi.cfg)"
-    elif [[ -L /etc/grub2.cfg ]]; then
-      dest="$(readlink -f /etc/grub2.cfg)"
-    elif [[ -f /boot/grub2/grub.cfg ]]; then
-      dest=/boot/grub2/grub.cfg
-    elif [[ -f /boot/efi/EFI/fedora/grub.cfg ]]; then
-      dest=/boot/efi/EFI/fedora/grub.cfg
-    elif [[ -f /boot/efi/EFI/redhat/grub.cfg ]]; then
-      dest=/boot/efi/EFI/redhat/grub.cfg
-    elif [[ -f /boot/efi/EFI/centos/grub.cfg ]]; then
-      dest=/boot/efi/EFI/centos/grub.cfg
+  trap - EXIT HUP INT TERM
+  set +e
+
+  if ((ONESHOT_ARMED == 1 && REBOOT_ACCEPTED == 0)); then
+    if [[ -z "$GRUB_EDITENV" || -z "$GRUB_ENV" || ! -f "$GRUB_ENV" ]]; then
+      warn "URGENT: the armed Omarchy one-shot could not be inspected because its GRUB tool or environment disappeared; select the normal OS manually at the next boot"
     else
-      dest=/boot/grub2/grub.cfg
+      environment_output="$("$GRUB_EDITENV" "$GRUB_ENV" list 2>/dev/null)"
+      environment_status=$?
+      if ((environment_status != 0)); then
+        warn "URGENT: could not inspect the possibly armed Omarchy one-shot; select the normal OS manually at the next boot"
+      else
+        current="$(awk -F= '$1 == "next_entry" { sub(/^[^=]*=/, ""); print; exit }' <<<"$environment_output")"
+        if [[ "$current" == "$ENTRY_ID" ]]; then
+          "$GRUB_EDITENV" "$GRUB_ENV" unset next_entry >/dev/null 2>&1
+          unset_status=$?
+          if ((unset_status == 0)); then
+            sync -f "$GRUB_ENV" >/dev/null 2>&1
+            sync_status=$?
+          fi
+          environment_output="$("$GRUB_EDITENV" "$GRUB_ENV" list 2>/dev/null)"
+          environment_status=$?
+          if ((unset_status == 0 && sync_status == 0 && environment_status == 0)); then
+            current="$(awk -F= '$1 == "next_entry" { sub(/^[^=]*=/, ""); print; exit }' <<<"$environment_output")"
+          fi
+          if ((unset_status == 0 && sync_status == 0 && environment_status == 0)) && [[ -z "$current" ]]; then
+            ONESHOT_ARMED=0
+            warn "cancelled the armed Omarchy one-shot because the launcher exited before reboot was accepted"
+          else
+            warn "URGENT: could not cancel the armed Omarchy one-shot; select the normal OS manually at the next boot"
+          fi
+        fi
+      fi
     fi
-  elif have update-grub || have grub-mkconfig; then
-    OS_FAMILY="${OS_FAMILY:-debian}"
-    if have update-grub; then
-      GRUB_MKCONFIG=update-grub
-    else
-      GRUB_MKCONFIG=grub-mkconfig
-    fi
-    have grub-reboot || die "Debian-family system but grub-reboot is missing (install grub-common)"
-    GRUB_REBOOT=grub-reboot
-    dest=/boot/grub/grub.cfg
-  else
-    die "unsupported bootloader setup.
-Need GRUB on Ubuntu/Debian (update-grub, grub-reboot)
-or Fedora/RHEL (grub2-mkconfig, grub2-reboot).
-This looks like: ${OS_NAME:-unknown}"
   fi
 
-  GRUB_CFG="$dest"
-  [[ -d /etc/grub.d ]] || die "missing /etc/grub.d — is GRUB installed?"
+  if ((USB_WRITE_STARTED == 1 && USB_WRITE_COMPLETE == 0)); then
+    warn "the USB write did not complete; the selected USB may be partially overwritten and must be reflashed before use"
+  fi
+
+  if [[ -n "$ISO_MOUNT" ]] && mountpoint -q -- "$ISO_MOUNT" 2>/dev/null; then
+    umount -- "$ISO_MOUNT" 2>/dev/null || warn "could not unmount temporary ISO mount: $ISO_MOUNT"
+  fi
+
+  if [[ -n "$ISO_MOUNT" && -d "$ISO_MOUNT" ]]; then
+    rmdir -- "$ISO_MOUNT" 2>/dev/null || true
+  fi
+
+  for path in "${TEMP_PATHS[@]}"; do
+    if [[ -f "$path" || -L "$path" ]]; then
+      rm -f -- "$path"
+    elif [[ -d "$path" ]]; then
+      case "$path" in
+        "$STATE_DIR"/gnupg.* | /tmp/omarchy-jump-key.*)
+          rm -rf --one-file-system -- "$path"
+          ;;
+        *)
+          rmdir -- "$path" 2>/dev/null || true
+          ;;
+      esac
+    fi
+  done
+
+  return "$exit_status"
+}
+
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+detect_os() {
+  if [[ -r /etc/os-release ]]; then
+    # os-release is a root-owned operating-system contract.
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    OS_NAME="${PRETTY_NAME:-${NAME:-unknown Linux}}"
+    OS_ID="${ID:-}"
+  fi
+}
+
+package_hint() {
+  case "$OS_ID" in
+    ubuntu | debian | linuxmint | elementary | zorin)
+      printf '%s' "apt install curl gnupg grub-common efibootmgr util-linux"
+      ;;
+    fedora | rhel | rocky | almalinux | centos)
+      printf '%s' "dnf install curl gnupg2 grub2-tools-extra efibootmgr util-linux"
+      ;;
+    arch | endeavouros | manjaro)
+      printf '%s' "pacman -S curl gnupg grub efibootmgr util-linux"
+      ;;
+    *)
+      printf '%s' "install curl, GnuPG, efibootmgr, util-linux, and the complete GRUB 2 tools"
+      ;;
+  esac
+}
+
+prepare_state_dir() {
+  local lock_file="$STATE_DIR/lock"
+
+  ensure_secure_directory "$STATE_DIR"
+  ensure_secure_directory "$IMAGE_DIR"
+
+  if [[ -e "$lock_file" || -L "$lock_file" ]]; then
+    [[ -f "$lock_file" && ! -L "$lock_file" ]] || die "$lock_file must be a regular non-symlink file"
+    [[ "$(stat -c '%u:%a' -- "$lock_file")" == "0:600" ]] || die "$lock_file must be root-owned mode 0600"
+  else
+    install -o root -g root -m 0600 -- /dev/null "$lock_file"
+  fi
+
+  exec {LOCK_FD}>"$lock_file"
+  flock -n "$LOCK_FD" || die "another omarchy-jump process is running"
+}
+
+ensure_secure_directory() {
+  local directory="$1"
+
+  if [[ -e "$directory" || -L "$directory" ]]; then
+    [[ -d "$directory" && ! -L "$directory" ]] || die "$directory must be a real directory, not a symlink"
+    [[ "$(stat -c '%u:%a' -- "$directory")" == "0:700" ]] || die "$directory must be root-owned mode 0700"
+  else
+    install -d -o root -g root -m 0700 -- "$directory"
+  fi
+}
+
+root_controls_path() {
+  local path="$1"
+  local owner=""
+  local mode=""
+
+  [[ -e "$path" && ! -L "$path" ]] || return 1
+  IFS=' ' read -r owner mode < <(stat -c '%u %a' -- "$path") || return 1
+  [[ "$owner" == 0 && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+  (((8#$mode & 022) == 0))
+}
+
+require_root_controlled_file() {
+  local path="$1"
+  local description="$2"
+
+  [[ -f "$path" && ! -L "$path" ]] || die "$description must be a regular non-symlink file: $path"
+  root_controls_path "$path" || die "$description must be root-owned and not group/other-writable: $path"
+}
+
+require_root_controlled_directory() {
+  local path="$1"
+  local description="$2"
+
+  [[ -d "$path" && ! -L "$path" ]] || die "$description must be a real directory: $path"
+  root_controls_path "$path" || die "$description must be root-owned and not group/other-writable: $path"
+}
+
+all_commands_exist() {
+  local command_name
+
+  for command_name in "$@"; do
+    have "$command_name" || return 1
+  done
+}
+
+detect_grub_tools() {
+  if all_commands_exist grub-mkconfig grub-editenv grub-probe grub-script-check; then
+    GRUB_PREFIX="grub"
+  elif all_commands_exist grub2-mkconfig grub2-editenv grub2-probe grub2-script-check; then
+    GRUB_PREFIX="grub2"
+  else
+    die "a coherent GRUB 2 tool bundle was not found. Try: $(package_hint)"
+  fi
+
+  GRUB_MKCONFIG="${GRUB_PREFIX}-mkconfig"
+  GRUB_EDITENV="${GRUB_PREFIX}-editenv"
+  GRUB_PROBE="${GRUB_PREFIX}-probe"
+  GRUB_SCRIPT_CHECK="${GRUB_PREFIX}-script-check"
+}
+
+require_grub_tool_bundle() {
+  local prefix="$1"
+
+  [[ "$prefix" == "grub" || "$prefix" == "grub2" ]] || die "internal error: invalid GRUB tool prefix"
+  all_commands_exist "${prefix}-mkconfig" "${prefix}-editenv" "${prefix}-probe" "${prefix}-script-check" ||
+    die "the complete recorded GRUB 2 tool bundle is unavailable. Try: $(package_hint)"
+
+  GRUB_PREFIX="$prefix"
+  GRUB_MKCONFIG="${prefix}-mkconfig"
+  GRUB_EDITENV="${prefix}-editenv"
+  GRUB_PROBE="${prefix}-probe"
+  GRUB_SCRIPT_CHECK="${prefix}-script-check"
+}
+
+resolve_grub_config() {
+  local config_alias=""
+  local resolved=""
+
+  if [[ "$GRUB_PREFIX" == "grub" ]]; then
+    [[ -f /boot/grub/grub.cfg && ! -L /boot/grub/grub.cfg ]] ||
+      die "expected active GRUB config /boot/grub/grub.cfg must be a regular non-symlink file"
+    GRUB_CONFIG="/boot/grub/grub.cfg"
+  else
+    if [[ "$BOOT_MODE" == "UEFI" && -L /etc/grub2-efi.cfg ]]; then
+      config_alias="/etc/grub2-efi.cfg"
+    elif [[ "$BOOT_MODE" == "BIOS" && -L /etc/grub2.cfg ]]; then
+      config_alias="/etc/grub2.cfg"
+    elif [[ -f /boot/grub2/grub.cfg ]]; then
+      config_alias="/boot/grub2/grub.cfg"
+    else
+      die "could not resolve an existing canonical GRUB config; refusing to guess"
+    fi
+
+    resolved="$(readlink -f -- "$config_alias")"
+    [[ -n "$resolved" && -f "$resolved" ]] || die "GRUB config target is missing: $config_alias"
+    case "$resolved" in
+      /boot/grub2/grub.cfg)
+        GRUB_CONFIG="$resolved"
+        ;;
+      /boot/efi/EFI/* | /efi/EFI/*)
+        die "refusing to overwrite EFI vendor stub: $resolved"
+        ;;
+      *)
+        die "unrecognized GRUB config target: $resolved"
+        ;;
+    esac
+  fi
+
+  GRUB_ENV="$(dirname -- "$GRUB_CONFIG")/grubenv"
+  require_root_controlled_file "$GRUB_CONFIG" "active GRUB config"
+  require_root_controlled_file "$GRUB_ENV" "GRUB environment block"
+  require_root_controlled_directory "$(dirname -- "$GRUB_CONFIG")" "GRUB config directory"
+  require_root_controlled_directory /etc/grub.d "GRUB generator directory"
+}
+
+reconcile_secure_boot_states() {
+  local mok_state="$1"
+  local firmware_state="$2"
+  local setup_mode="$3"
+
+  if [[ "$setup_mode" == "enabled" && ("$mok_state" == "enabled" || "$firmware_state" == "enabled") ]]; then
+    printf 'unknown\n'
+    return 0
+  fi
+  if [[ "$setup_mode" == "enabled" && "$firmware_state" == "unknown" ]]; then
+    firmware_state="disabled"
+  fi
+  if [[ "$mok_state" != "unknown" && "$firmware_state" != "unknown" && "$mok_state" != "$firmware_state" ]]; then
+    printf 'unknown\n'
+  elif [[ "$mok_state" == "enabled" || "$firmware_state" == "enabled" ]]; then
+    printf 'enabled\n'
+  elif [[ "$mok_state" == "disabled" || "$firmware_state" == "disabled" ]]; then
+    printf 'disabled\n'
+  else
+    printf 'unknown\n'
+  fi
+}
+
+secure_boot_state() {
+  local mok_state="unknown"
+  local firmware_state="unknown"
+  local setup_mode="unknown"
+  local state=""
+  local variable=""
+  local setup_variable=""
+  local value=""
+
+  if [[ "$BOOT_MODE" != "UEFI" ]]; then
+    printf 'disabled\n'
+    return 0
+  fi
+
+  if have mokutil; then
+    if state="$(mokutil --sb-state 2>/dev/null)"; then
+      case "$state" in
+        *"SecureBoot enabled"* | *"Secure Boot enabled"*)
+          mok_state="enabled"
+          ;;
+        *"SecureBoot disabled"* | *"Secure Boot disabled"*)
+          mok_state="disabled"
+          ;;
+      esac
+    fi
+  fi
+
+  variable="/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+  if [[ -r "$variable" ]]; then
+    value="$(od -An -t u1 -j 4 -N 1 -- "$variable" 2>/dev/null | tr -d '[:space:]')" || {
+      printf 'unknown\n'
+      return 0
+    }
+    case "$value" in
+      1) firmware_state="enabled" ;;
+      0) firmware_state="disabled" ;;
+    esac
+  fi
+  setup_variable="/sys/firmware/efi/efivars/SetupMode-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+  if [[ -r "$setup_variable" ]]; then
+    value="$(od -An -t u1 -j 4 -N 1 -- "$setup_variable" 2>/dev/null | tr -d '[:space:]')" || {
+      printf 'unknown\n'
+      return 0
+    }
+    [[ "$value" != 1 ]] || setup_mode="enabled"
+  fi
+  reconcile_secure_boot_states "$mok_state" "$firmware_state" "$setup_mode"
+}
+
+verify_real_host_context() {
+  local probe_status=0
+  local root_source=""
+  local root_device=""
+  local init_root_identity=""
+  local self_root_identity=""
+  local init_mount_namespace=""
+  local self_mount_namespace=""
+
+  [[ ! -e /.dockerenv && ! -e /run/.containerenv ]] ||
+    die "containers are unsupported; run the launcher from the installed host OS"
+  need systemd-detect-virt
+
+  if systemd-detect-virt --quiet --container; then
+    die "containers are unsupported; run the launcher from the installed host OS"
+  else
+    probe_status=$?
+    ((probe_status == 1)) || die "container detection failed closed (systemd-detect-virt status $probe_status)"
+  fi
+  if systemd-detect-virt --quiet --chroot; then
+    die "chroots are unsupported; run the launcher from the installed host OS"
+  else
+    probe_status=$?
+    ((probe_status == 1)) || die "chroot detection failed closed (systemd-detect-virt status $probe_status)"
+  fi
+  if systemd-detect-virt --quiet --private-users; then
+    die "user namespaces are unsupported; run the launcher from the installed host OS"
+  else
+    probe_status=$?
+    ((probe_status == 1)) || die "user-namespace detection failed closed (systemd-detect-virt status $probe_status)"
+  fi
+
+  init_mount_namespace="$(readlink -- /proc/1/ns/mnt)" || die "could not read PID 1 mount namespace"
+  self_mount_namespace="$(readlink -- /proc/self/ns/mnt)" || die "could not read launcher mount namespace"
+  [[ -n "$init_mount_namespace" && "$self_mount_namespace" == "$init_mount_namespace" ]] ||
+    die "the launcher is not in PID 1's mount namespace; refusing host boot or raw-disk changes"
+
+  init_root_identity="$(stat -Lc '%d:%i' -- /proc/1/root)" || die "could not identify PID 1 root"
+  self_root_identity="$(stat -Lc '%d:%i' -- /)" || die "could not identify launcher root"
+  [[ -n "$init_root_identity" && "$self_root_identity" == "$init_root_identity" ]] ||
+    die "the launcher root differs from PID 1's root; chroot execution is unsupported"
+
+  root_source="$(findmnt -n -o SOURCE --target /)" || die "could not resolve the host root filesystem"
+  root_source="${root_source%%\[*}"
+  root_device="$(readlink -f -- "$root_source")" || die "could not resolve the host root device: $root_source"
+  [[ -b "$root_device" ]] ||
+    die "the host root is not backed by a visible block device ($root_source); refusing boot or raw-disk changes"
+}
+
+read_active_uefi_entry() {
+  local firmware_output=""
+  local current=""
+
+  [[ "$BOOT_MODE" == "UEFI" ]] || die "internal error: active UEFI entry requested outside UEFI mode"
+  [[ -z "$ACTIVE_UEFI_ENTRY" ]] || return 0
+  need efibootmgr
+  firmware_output="$(efibootmgr -v 2>/dev/null)" || die "could not read the active UEFI boot entry"
+  current="$(awk '/^BootCurrent:/ { print $2; exit }' <<<"$firmware_output")"
+  [[ "$current" =~ ^[[:xdigit:]]{4}$ ]] || die "UEFI BootCurrent is unavailable; refusing to guess the active bootloader"
+  ACTIVE_UEFI_ENTRY="$(awk -v current="$current" '$1 ~ ("^Boot" current "[*]?") { print; exit }' <<<"$firmware_output")"
+  [[ -n "$ACTIVE_UEFI_ENTRY" ]] || die "could not resolve UEFI BootCurrent=$current"
+}
+
+resolve_active_uefi_boot_disk() {
+  local entry_lower=""
+  local hd_component=""
+  local partition_number=""
+  local partition_scheme=""
+  local partuuid=""
+  local parttype=""
+  local loader_path=""
+  local loader_component=""
+  local matches_output=""
+  local matches=()
+  local partition=""
+  local ancestors_output=""
+  local ancestor_name=""
+  local ancestor_type=""
+  local disks=()
+
+  read_active_uefi_entry
+  entry_lower="${ACTIVE_UEFI_ENTRY,,}"
+  [[ "$entry_lower" == *"hd("* ]] || die "active UEFI entry has no hard-drive device path; USB target safety cannot be proven"
+  hd_component="${entry_lower#*hd(}"
+  hd_component="${hd_component%%)*}"
+  IFS=',' read -r partition_number partition_scheme partuuid _ <<<"$hd_component"
+  [[ "$partition_number" =~ ^[0-9]+$ && "$partition_scheme" == "gpt" ]] ||
+    die "active UEFI entry is not backed by an identifiable GPT partition; USB target safety cannot be proven"
+  [[ "$partuuid" =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] ||
+    die "active UEFI entry contains an invalid GPT partition identifier"
+
+  need blkid
+  matches_output="$(blkid -t "PARTUUID=$partuuid" -o device 2>/dev/null)" ||
+    die "could not map the active UEFI GPT partition $partuuid to a block device"
+  mapfile -t matches <<<"$matches_output"
+  ((${#matches[@]} == 1)) || die "active UEFI GPT partition $partuuid is not unique"
+  partition="$(readlink -f -- "${matches[0]}")" || die "could not resolve active UEFI partition ${matches[0]}"
+  [[ -b "$partition" ]] || die "active UEFI partition is not a block device: $partition"
+  parttype="$(lsblk -dn -o PARTTYPE -- "$partition" 2>/dev/null)" || die "could not identify the active UEFI partition type"
+  [[ "${parttype,,}" == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" ]] ||
+    die "active UEFI loader is not on an EFI System Partition"
+
+  loader_component="${entry_lower#*hd(}"
+  loader_component="${loader_component#*)/}"
+  [[ "$loader_component" != "$entry_lower" ]] ||
+    die "active UEFI entry does not expose a loader component after its hard-drive node"
+  if [[ "$loader_component" == file\(*\) ]]; then
+    loader_path="${loader_component#file(}"
+    loader_path="${loader_path%)}"
+  elif [[ "$loader_component" == \\efi\\* ]]; then
+    # Newer efibootmgr versions render a MEDIA_FILEPATH_DP node directly as
+    # HD(...)/\EFI\vendor\loader.efi instead of HD(...)/File(...).
+    loader_path="$loader_component"
+  else
+    die "active UEFI entry has an intervening or unsupported loader device-path node: $ACTIVE_UEFI_ENTRY"
+  fi
+  loader_path="${loader_path//\\//}"
+  [[ "$loader_path" =~ ^/efi/[a-z0-9._+-]+/[a-z0-9._+-]+$ && "$loader_path" != *".."* ]] ||
+    die "active UEFI loader path is unsafe or unsupported: $loader_path"
+
+  ancestors_output="$(lsblk -srpno NAME,TYPE -- "$partition" 2>/dev/null)" ||
+    die "could not resolve the disk containing the active UEFI partition"
+  while IFS=' ' read -r ancestor_name ancestor_type; do
+    [[ -n "$ancestor_name" ]] || continue
+    if [[ "$ancestor_type" == "disk" ]]; then
+      ancestor_name="$(readlink -f -- "$ancestor_name")" || die "could not resolve active UEFI disk $ancestor_name"
+      disks+=("$ancestor_name")
+    fi
+  done <<<"$ancestors_output"
+  ((${#disks[@]} == 1)) || die "active UEFI partition does not resolve to exactly one whole disk"
+  ACTIVE_ESP_PARTITION="$partition"
+  ACTIVE_BOOT_DISK="${disks[0]}"
+  ACTIVE_LOADER_RELATIVE="$loader_path"
+}
+
+verify_active_uefi_grub() {
+  local loader_basename=""
+
+  [[ "$BOOT_MODE" == "UEFI" ]] || return 0
+  [[ -n "$ACTIVE_ESP_PARTITION" && -n "$ACTIVE_LOADER_RELATIVE" ]] ||
+    die "active UEFI partition and loader were not resolved"
+  loader_basename="${ACTIVE_LOADER_RELATIVE##*/}"
+  case "$loader_basename" in
+    shim.efi | shimx64.efi | grubx64.efi) ;;
+    *)
+      die "active UEFI executable is not an allowlisted GRUB/shim loader: ${loader_basename:-unknown}"
+      ;;
+  esac
+}
+
+binary_identifies_grub_second_stage() {
+  local loader="$1"
+
+  grep -aFiq -- 'grubx64.efi' "$loader" ||
+    grep -aPiq -- 'g\x00r\x00u\x00b\x00x\x006\x004\x00\.\x00e\x00f\x00i\x00' "$loader"
+}
+
+verify_vendor_grub_stub() {
+  local vendor_stub="$1"
+  local config_uuid="$2"
+  local expected_prefix_path="$3"
+  local line=""
+  local normalized=""
+  local commands=()
+  local words=()
+  local word=""
+  # shellcheck disable=SC2016 # $ is a literal GRUB-variable marker in this regex.
+  local prefix_regex='^[[:space:]]*set[[:space:]]+prefix=\(\$([A-Za-z_][A-Za-z0-9_]*)\)(/[A-Za-z0-9._+/@-]*)[[:space:]]*$'
+  local prefix_variable=""
+  local prefix_path=""
+  local search_variable=""
+  local search_uuid=""
+  local option_no_floppy_count=0
+  local option_root_dev_only_count=0
+  local option_set_count=0
+  local option_uuid_count=0
+  local configfile_index=2
+  local expected_direct_config=""
+  local expected_direct_config_braced=""
+
+  while IFS= read -r line; do
+    line="${line//$'\r'/}"
+    [[ "$line" != *'#'* ]] || {
+      [[ "$line" =~ ^[[:space:]]*# ]] && continue
+      die "vendor GRUB stub contains an inline comment in its boot chain"
+    }
+    [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+    commands+=("$line")
+  done <"$vendor_stub"
+  ((${#commands[@]} == 3 || ${#commands[@]} == 4)) ||
+    die "vendor GRUB stub must contain the audited search, prefix, optional export, and configfile commands"
+
+  IFS=$' \t' read -r -a words <<<"${commands[0]}"
+  ((${#words[@]} >= 3)) || die "vendor GRUB stub has an incomplete filesystem search"
+  case "${words[0]}" in
+    search.fs_uuid)
+      search_uuid="${words[1]}"
+      search_variable="${words[2]}"
+      [[ "$search_variable" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "vendor GRUB stub uses an unsafe search variable"
+      for word in "${words[@]:3}"; do
+        [[ "$word" =~ ^[A-Za-z0-9_,.+-]+$ ]] ||
+          die "vendor GRUB stub contains an unsafe filesystem-search hint: $word"
+      done
+      ;;
+    search)
+      search_uuid=""
+      search_variable=""
+      for word in "${words[@]:1}"; do
+        case "$word" in
+          --no-floppy) option_no_floppy_count=$((option_no_floppy_count + 1)) ;;
+          --root-dev-only) option_root_dev_only_count=$((option_root_dev_only_count + 1)) ;;
+          --fs-uuid) option_uuid_count=$((option_uuid_count + 1)) ;;
+          --set=*)
+            option_set_count=$((option_set_count + 1))
+            search_variable="${word#--set=}"
+            ;;
+          --*) die "vendor GRUB stub uses an unsupported search option: $word" ;;
+          *)
+            [[ -z "$search_uuid" ]] || die "vendor GRUB stub search has an ambiguous operand"
+            search_uuid="$word"
+            ;;
+        esac
+      done
+      ((option_no_floppy_count <= 1 && option_root_dev_only_count <= 1)) ||
+        die "vendor GRUB stub repeats an optional filesystem-search constraint"
+      ((option_uuid_count == 1 && option_set_count == 1)) ||
+        die "vendor GRUB stub search must use exactly one --fs-uuid and --set option"
+      [[ "$search_variable" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "vendor GRUB stub uses an unsafe search variable"
+      ;;
+    *) die "vendor GRUB stub does not begin with a filesystem-UUID search" ;;
+  esac
+  [[ "${search_uuid,,}" == "${config_uuid,,}" ]] || die "vendor GRUB stub searches for a different config filesystem UUID"
+
+  normalized="${commands[1]//\'/}"
+  normalized="${normalized//\"/}"
+  [[ "$normalized" =~ $prefix_regex ]] || die "vendor GRUB stub has an unsupported prefix command"
+  prefix_variable="${BASH_REMATCH[1]}"
+  prefix_path="${BASH_REMATCH[2]}"
+  [[ "$prefix_variable" == "$search_variable" ]] ||
+    die "vendor GRUB stub prefix uses a different, case-sensitive variable than its search command"
+  [[ "$prefix_path" == "$expected_prefix_path" ]] ||
+    die "active UEFI GRUB stub points to $prefix_path, not the resolved config prefix $expected_prefix_path"
+
+  if ((${#commands[@]} == 4)); then
+    normalized="${commands[2]//[[:space:]]/}"
+    # Enterprise Linux stubs export the already-proven prefix before chaining.
+    # shellcheck disable=SC2016 # These are literal GRUB variables.
+    case "$normalized" in
+      'export$prefix' | 'export${prefix}') ;;
+      *) die "vendor GRUB stub contains an unsupported command between prefix and configfile" ;;
+    esac
+    configfile_index=3
+  fi
+
+  normalized="${commands[configfile_index]//\'/}"
+  normalized="${normalized//\"/}"
+  IFS=$' \t' read -r -a words <<<"$normalized"
+  ((${#words[@]} == 2)) || die "vendor GRUB stub contains an ambiguous configfile command"
+  [[ "${words[0]}" == "configfile" ]] || die "vendor GRUB stub does not end with configfile"
+  expected_direct_config='($'"$prefix_variable"')'"$prefix_path/grub.cfg"
+  # shellcheck disable=SC2016 # ${ is a literal GRUB-variable delimiter.
+  expected_direct_config_braced='(${'"$prefix_variable"'})'"$prefix_path/grub.cfg"
+  # shellcheck disable=SC2016 # These are literal GRUB variables.
+  case "${words[1]}" in
+    '$prefix/grub.cfg' | '${prefix}/grub.cfg') ;;
+    *)
+      [[ "${words[1]}" == "$expected_direct_config" || "${words[1]}" == "$expected_direct_config_braced" ]] ||
+        die "vendor GRUB stub does not chain through its proven prefix"
+      ;;
+  esac
+}
+
+verify_active_grub_binding() {
+  local esp_mount_output=""
+  local esp_mount=""
+  local esp_fstype=""
+  local extra_mount=""
+  local loader_file=""
+  local loader_directory=""
+  local loader_directory_relative=""
+  local grub_binary=""
+  local vendor_stub=""
+  local config_mount=""
+  local config_root=""
+  local config_relative=""
+  local config_grub_path=""
+  local expected_prefix_path=""
+  local config_uuid=""
+  local config_source=""
+  local config_device=""
+  local env_mount=""
+  local env_root=""
+  local env_relative=""
+  local env_grub_path=""
+  local env_source=""
+  local env_device=""
+  local uuid_devices_output=""
+  local uuid_devices=()
+  local uuid_device=""
+
+  esp_mount_output="$(findmnt -rn -S "$ACTIVE_ESP_PARTITION" -o TARGET,FSTYPE 2>/dev/null)" ||
+    die "the active EFI System Partition must already be mounted for bootloader binding proof"
+  IFS=$' \t' read -r esp_mount esp_fstype <<<"${esp_mount_output%%$'\n'*}"
+  extra_mount="${esp_mount_output#*$'\n'}"
+  [[ -n "$esp_mount" && "$extra_mount" == "$esp_mount_output" ]] ||
+    die "the active EFI System Partition must have exactly one visible mountpoint"
+  case "$esp_fstype" in
+    vfat | fat | msdos) ;;
+    *) die "active EFI System Partition has unexpected filesystem: ${esp_fstype:-unknown}" ;;
+  esac
+
+  loader_file="${esp_mount%/}$ACTIVE_LOADER_RELATIVE"
+  loader_directory="${loader_file%/*}"
+  loader_directory_relative="${ACTIVE_LOADER_RELATIVE%/*}"
+  case "$OS_ID:$loader_directory_relative" in
+    ubuntu:/efi/ubuntu | debian:/efi/debian | fedora:/efi/fedora | almalinux:/efi/almalinux | rocky:/efi/rocky | rhel:/efi/redhat) ;;
+    *) die "active UEFI vendor directory does not match this tested distribution identity: $OS_ID:$loader_directory_relative" ;;
+  esac
+  grub_binary="$loader_directory/grubx64.efi"
+  vendor_stub="$loader_directory/grub.cfg"
+  require_root_controlled_directory "$esp_mount" "active EFI System Partition mountpoint"
+  require_root_controlled_directory "${esp_mount%/}/efi" "active EFI executable directory"
+  require_root_controlled_directory "$loader_directory" "active EFI vendor directory"
+  require_root_controlled_file "$loader_file" "active UEFI loader"
+  require_root_controlled_file "$grub_binary" "active UEFI GRUB executable"
+  require_root_controlled_file "$vendor_stub" "active UEFI vendor GRUB stub"
+  require_root_controlled_file "$GRUB_CONFIG" "active GRUB config"
+  require_root_controlled_file "$GRUB_ENV" "active GRUB environment"
+  require_root_controlled_directory "$(dirname -- "$GRUB_CONFIG")" "active GRUB config directory"
+  require_root_controlled_directory /etc/grub.d "GRUB generator directory"
+  if [[ "${loader_file##*/}" != "grubx64.efi" ]]; then
+    binary_identifies_grub_second_stage "$loader_file" ||
+      die "active shim does not identify its expected colocated grubx64.efi second stage"
+  fi
+  grep -aFiq -- "${loader_directory_relative#/}" "$grub_binary" ||
+    die "active grubx64.efi does not embed its colocated EFI vendor directory; config binding is unproven"
+
+  config_mount="$(findmnt -n -o TARGET --target "$GRUB_CONFIG")" || die "could not resolve the active GRUB config mountpoint"
+  config_root="$(findmnt -n -o FSROOT --target "$GRUB_CONFIG")" || die "could not resolve the active GRUB config filesystem root"
+  [[ "$GRUB_CONFIG" == "$config_mount" || "$GRUB_CONFIG" == "$config_mount/"* || "$config_mount" == "/" ]] ||
+    die "active GRUB config is outside its reported mountpoint"
+  config_relative="${GRUB_CONFIG#"$config_mount"}"
+  config_relative="/${config_relative#/}"
+  config_grub_path="$(join_absolute_paths "$config_root" "$config_relative")"
+  [[ "$config_grub_path" == */grub.cfg ]] || die "active GRUB config does not end in /grub.cfg"
+  expected_prefix_path="${config_grub_path%/grub.cfg}"
+  config_uuid="$($GRUB_PROBE --target=fs_uuid "$GRUB_CONFIG")" ||
+    die "GRUB could not identify the active config filesystem UUID"
+  [[ "$config_uuid" =~ ^[A-Fa-f0-9-]{4,64}$ ]] || die "active GRUB config has an unsafe filesystem UUID"
+
+  config_source="$(findmnt -n -o SOURCE --target "$GRUB_CONFIG")" || die "could not resolve the active GRUB config source"
+  config_source="${config_source%%\[*}"
+  config_device="$(readlink -f -- "$config_source")" || die "could not resolve the active GRUB config block device"
+  [[ -b "$config_device" ]] || die "active GRUB config is not stored on a visible block device"
+  env_mount="$(findmnt -n -o TARGET --target "$GRUB_ENV")" || die "could not resolve the active GRUB environment mountpoint"
+  env_root="$(findmnt -n -o FSROOT --target "$GRUB_ENV")" || die "could not resolve the active GRUB environment filesystem root"
+  env_source="$(findmnt -n -o SOURCE --target "$GRUB_ENV")" || die "could not resolve the active GRUB environment source"
+  env_source="${env_source%%\[*}"
+  env_device="$(readlink -f -- "$env_source")" || die "could not resolve the active GRUB environment block device"
+  [[ "$env_mount" == "$config_mount" && "$env_root" == "$config_root" && "$env_device" == "$config_device" ]] ||
+    die "GRUB environment is on a nested or different mount from the proven active config"
+  [[ "$GRUB_ENV" == "$env_mount" || "$GRUB_ENV" == "$env_mount/"* || "$env_mount" == "/" ]] ||
+    die "active GRUB environment is outside its reported mountpoint"
+  env_relative="${GRUB_ENV#"$env_mount"}"
+  env_relative="/${env_relative#/}"
+  env_grub_path="$(join_absolute_paths "$env_root" "$env_relative")"
+  [[ "$env_grub_path" == "$expected_prefix_path/grubenv" ]] ||
+    die "Linux and firmware GRUB resolve different environment-block paths"
+  uuid_devices_output="$(blkid -t "UUID=$config_uuid" -o device | sort -u)" ||
+    die "could not enumerate all devices with active GRUB config UUID $config_uuid"
+  [[ -n "$uuid_devices_output" ]] || die "active GRUB config UUID was not found by blkid"
+  mapfile -t uuid_devices <<<"$uuid_devices_output"
+  ((${#uuid_devices[@]} == 1)) || die "active GRUB config filesystem UUID is duplicated across attached disks"
+  uuid_device="$(readlink -f -- "${uuid_devices[0]}")" || die "could not resolve active GRUB config UUID device"
+  [[ "$uuid_device" == "$config_device" ]] || die "active GRUB config UUID maps to a different block device"
+
+  verify_vendor_grub_stub "$vendor_stub" "$config_uuid" "$expected_prefix_path"
+}
+
+plain_storage_source() {
+  local path="$1"
+  local purpose="$2"
+  local source=""
+  local device=""
+  local device_type=""
+
+  source="$(findmnt -n -o SOURCE --target "$path")" || die "could not resolve storage for $purpose"
+  device="${source%%\[*}"
+  device="$(readlink -f -- "$device")"
+  case "$device" in
+    /dev/mapper/* | /dev/dm-* | /dev/md* | /dev/zvol/*)
+      die "$purpose is on unsupported device-mapper, RAID, or ZFS storage: $device"
+      ;;
+    /dev/*) ;;
+    *)
+      die "$purpose is not on a local block device: $source"
+      ;;
+  esac
+
+  device_type="$(lsblk -ndo TYPE -- "$device" 2>/dev/null | head -n 1)"
+  case "$device_type" in
+    disk | part) ;;
+    *)
+      die "$purpose must be on a plain disk or partition (found ${device_type:-unknown})"
+      ;;
+  esac
+}
+
+verify_grub_environment_safety() {
+  local fstype=""
+  local abstraction=""
+  local environment_output=""
+  local line=""
+
+  fstype="$(findmnt -n -o FSTYPE --target "$GRUB_ENV")" || die "could not resolve GRUB environment filesystem"
+  case "$fstype" in
+    ext2 | ext3 | ext4 | vfat | fat | msdos) ;;
+    *)
+      die "GRUB cannot safely clear a one-shot entry on $fstype; use a USB installer instead"
+      ;;
+  esac
+
+  plain_storage_source "$GRUB_ENV" "GRUB environment"
+  abstraction="$($GRUB_PROBE --target=abstraction "$GRUB_ENV" 2>/dev/null)" ||
+    die "GRUB could not probe its environment-block storage abstraction"
+  [[ -z "$abstraction" ]] || die "GRUB environment uses unsupported abstraction: $abstraction"
+  GRUB_ENV_CONTROL_STATE_SAFE=0
+  environment_output="$("$GRUB_EDITENV" "$GRUB_ENV" list)" || die "GRUB environment block is unreadable: $GRUB_ENV"
+  while IFS= read -r line; do
+    case "$line" in
+      env_block=*)
+        die "GRUB environment redirects one-shot state to an external raw block; use verified USB media instead"
+        ;;
+      initrdfail=?* | prev_entry=?*)
+        die "GRUB has pending initrd-fallback state that can replace next_entry; complete a normal boot before retrying"
+        ;;
+    esac
+  done <<<"$environment_output"
+  GRUB_ENV_CONTROL_STATE_SAFE=1
+}
+
+revalidate_boot_targets() {
+  require_root_controlled_file "$GRUB_CONFIG" "active GRUB config"
+  require_root_controlled_file "$GRUB_ENV" "active GRUB environment"
+  require_root_controlled_directory "$(dirname -- "$GRUB_CONFIG")" "active GRUB config directory"
+  require_root_controlled_directory /etc/grub.d "GRUB generator directory"
+  verify_active_grub_binding
+  verify_grub_environment_safety
+  "$GRUB_SCRIPT_CHECK" "$GRUB_CONFIG" >/dev/null || die "active GRUB config fails syntax validation"
+  verify_boot_contract
+  verify_persistent_default_safety
+}
+
+grub_env_command_targets_expected() {
+  local line="$1"
+  local words=()
+  local index=0
+  local target=""
+
+  IFS=$' \t' read -r -a words <<<"$line"
+  for ((index = 1; index < ${#words[@]}; index++)); do
+    case "${words[index]}" in
+      -f | --file)
+        ((index + 1 < ${#words[@]})) || return 1
+        [[ -z "$target" ]] || return 1
+        target="${words[index + 1]}"
+        index=$((index + 1))
+        ;;
+      --file=*)
+        [[ -z "$target" ]] || return 1
+        target="${words[index]#--file=}"
+        [[ -n "$target" ]] || return 1
+        ;;
+      -*)
+        return 1
+        ;;
+    esac
+  done
+
+  target="${target%;}"
+  if [[ "$target" == \"*\" && "$target" == *\" ]]; then
+    target="${target:1:${#target}-2}"
+  elif [[ "$target" == \'*\' && "$target" == *\' ]]; then
+    target="${target:1:${#target}-2}"
+  fi
+
+  # Supported layouts use GRUB's implicit $prefix/grubenv. An explicit --file
+  # operand is a GRUB filesystem path, not a Linux VFS path, and cannot be
+  # safely validated with readlink(1) here.
+  [[ -z "$target" ]]
+}
+
+verify_boot_contract() {
+  local line=""
+  local compact=""
+  local words=()
+  local word=""
+  local load_seen=0
+  local load_count=0
+  local load_has_whitelist=0
+  local load_has_next=0
+  local index=0
+  local if_depth=0
+  local environment_guard_depth=0
+  local config_directory_load_state=0
+  local config_directory_load_seen=0
+  local function_depth=0
+  local boot_block_state=0
+  local boot_block_seen=0
+  local save_variable_count=0
+  local external_block_state=0
+  local external_block_seen=0
+  local initrd_block_state=0
+  local initrd_block_seen=0
+
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+    compact="${line//[[:space:]]/}"
+    compact="${compact//\"/}"
+    compact="${compact//\'/}"
+
+    if ((config_directory_load_state != 0)); then
+      # Enterprise Linux uses config_directory first and $prefix as a
+      # fallback. GRUB defines config_directory as the directory containing
+      # the configfile currently being processed, so both branches resolve to
+      # the grubenv already proven by verify_active_grub_binding().
+      # shellcheck disable=SC2016 # These are literal GRUB variables.
+      case "$config_directory_load_state:$compact" in
+        '1:load_env-f${config_directory}/grubenv' | '1:load_env-f$config_directory/grubenv')
+          config_directory_load_state=2
+          ;;
+        '2:elif[-s$prefix/grubenv];then' | '2:elif[-s${prefix}/grubenv];then')
+          config_directory_load_state=3
+          ;;
+        '3:load_env')
+          config_directory_load_state=4
+          ;;
+        '4:fi')
+          config_directory_load_state=0
+          config_directory_load_seen=1
+          load_count=1
+          load_seen=1
+          ;;
+        *) die "GRUB config-directory environment load differs from the audited mutually exclusive sequence" ;;
+      esac
+      continue
+    fi
+
+    if ((external_block_state != 0)); then
+      # shellcheck disable=SC2016 # These are literal GRUB variables.
+      case "$external_block_state:$compact" in
+        '1:setenv_block=(${root})${env_block}' | '1:setenv_block=($root)$env_block')
+          external_block_state=2
+          ;;
+        '2:exportenv_block')
+          external_block_state=3
+          ;;
+        '3:load_env-f${env_block}' | '3:load_env-f$env_block')
+          external_block_state=4
+          ;;
+        '4:fi')
+          external_block_state=0
+          external_block_seen=1
+          ;;
+        *) die "GRUB external environment compatibility block differs from the audited GRUB 2.14 sequence" ;;
+      esac
+      continue
+    fi
+
+    if ((initrd_block_state != 0)); then
+      # shellcheck disable=SC2016 # These are literal GRUB variables.
+      case "$initrd_block_state:$compact" in
+        '1:setinitrdfail=') initrd_block_state=2 ;;
+        '2:elif[${initrdfail}=1];then' | '2:elif[$initrdfail=1];then') initrd_block_state=3 ;;
+        '3:setnext_entry=${prev_entry}' | '3:setnext_entry=$prev_entry') initrd_block_state=4 ;;
+        '4:setprev_entry=') initrd_block_state=5 ;;
+        '5:save_envprev_entry') initrd_block_state=6 ;;
+        '6:if[${next_entry}];then' | '6:if[$next_entry];then') initrd_block_state=7 ;;
+        '7:setinitrdfail=2') initrd_block_state=8 ;;
+        '8:fi') initrd_block_state=9 ;;
+        '9:fi')
+          initrd_block_state=0
+          initrd_block_seen=1
+          ;;
+        *) die "GRUB initrd-fallback compatibility block differs from the audited Ubuntu sequence" ;;
+      esac
+      continue
+    fi
+
+    if ((boot_block_state != 0)); then
+      case "$boot_block_state" in
+        1)
+          # shellcheck disable=SC2016 # These are literal GRUB variables.
+          case "$compact" in
+            'setdefault=${next_entry}' | 'setdefault=$next_entry') boot_block_state=2 ;;
+            *) die "GRUB next_entry block does not immediately select next_entry" ;;
+          esac
+          ;;
+        2)
+          [[ "$compact" == "setnext_entry=" ]] ||
+            die "GRUB next_entry block does not immediately clear next_entry in memory"
+          boot_block_state=3
+          ;;
+        3)
+          # GRUB 2.14 conditionally redirects next_entry only when env_block is
+          # present. That variable was proven absent on this supported FS.
+          # shellcheck disable=SC2016 # These are literal GRUB variables.
+          case "$compact" in
+            'if[${env_block}];then' | 'if[$env_block];then')
+              ((GRUB_ENV_CONTROL_STATE_SAFE == 1 && external_block_seen == 1)) ||
+                die "GRUB's conditional external environment path was not proven inactive"
+              boot_block_state=31
+              continue
+              ;;
+          esac
+          [[ "$line" =~ ^[[:space:]]*save_env([[:space:]]|$) ]] ||
+            die "GRUB next_entry block does not immediately persist its clear"
+          grub_env_command_targets_expected "$line" ||
+            die "GRUB config saves next_entry to a different environment block than $GRUB_ENV"
+          IFS=$' \t' read -r -a words <<<"$line"
+          save_variable_count=0
+          for ((index = 1; index < ${#words[@]}; index++)); do
+            case "${words[index]}" in
+              -f | --file) index=$((index + 1)) ;;
+              --file=*) ;;
+              *)
+                word="${words[index]%;}"
+                [[ "$word" == "next_entry" ]] || die "GRUB one-shot clear saves an unexpected variable: $word"
+                save_variable_count=$((save_variable_count + 1))
+                ;;
+            esac
+          done
+          ((save_variable_count == 1)) || die "GRUB one-shot clear does not save exactly next_entry"
+          boot_block_state=4
+          ;;
+        31)
+          # shellcheck disable=SC2016 # These are literal GRUB variables.
+          case "$compact" in
+            'save_env-f${env_block}next_entry' | 'save_env-f$env_blocknext_entry') boot_block_state=32 ;;
+            *) die "GRUB external next_entry clear differs from the audited GRUB 2.14 sequence" ;;
+          esac
+          ;;
+        32)
+          [[ "$compact" == else ]] || die "GRUB external next_entry clear lacks its safe implicit-file fallback"
+          boot_block_state=33
+          ;;
+        33)
+          [[ "$compact" == save_envnext_entry ]] ||
+            die "GRUB external next_entry clear does not fall back to the proven environment file"
+          boot_block_state=34
+          ;;
+        34)
+          [[ "$compact" == "fi" ]] || die "GRUB external next_entry clear conditional is incomplete"
+          boot_block_state=4
+          ;;
+        4)
+          case "$compact" in
+            setboot_once=true) boot_block_state=5 ;;
+            else) boot_block_state=6 ;;
+            fi)
+              boot_block_state=0
+              boot_block_seen=1
+              ;;
+            *) die "GRUB next_entry block contains an unexpected command after persisting its clear" ;;
+          esac
+          ;;
+        5)
+          [[ "$compact" == else ]] || die "GRUB next_entry boot_once assignment is not followed by its default branch"
+          boot_block_state=6
+          ;;
+        6)
+          [[ "$compact" == setdefault=* && "$compact" != *next_entry* ]] ||
+            die "GRUB next_entry default branch is missing or refers back to next_entry"
+          boot_block_state=7
+          ;;
+        7)
+          [[ "$compact" == "fi" ]] || die "GRUB next_entry select-and-clear block is not closed immediately"
+          boot_block_state=0
+          boot_block_seen=1
+          ;;
+        *) die "internal error: invalid GRUB one-shot parser state" ;;
+      esac
+      continue
+    fi
+
+    if [[ "$line" =~ ^[[:space:]]*function[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\{[[:space:]]*$ ]]; then
+      function_depth=$((function_depth + 1))
+      continue
+    elif [[ "$compact" == "}" && "$function_depth" -gt 0 ]]; then
+      function_depth=$((function_depth - 1))
+      continue
+    fi
+
+    # shellcheck disable=SC2016 # These are literal GRUB variables.
+    case "$compact" in
+      'if[${env_block}];then' | 'if[$env_block];then')
+        if ((function_depth == 0 && boot_block_seen == 0)); then
+          ((GRUB_ENV_CONTROL_STATE_SAFE == 1 && load_count == 1 && if_depth == 0 && external_block_seen == 0)) ||
+            die "GRUB external environment compatibility block is unproven, repeated, or misplaced"
+          external_block_state=1
+          continue
+        fi
+        ;;
+      'if[${initrdfail}=2];then' | 'if[$initrdfail=2];then')
+        ((GRUB_ENV_CONTROL_STATE_SAFE == 1 && load_count == 1 && if_depth == 0 && function_depth == 0 && initrd_block_seen == 0 && boot_block_seen == 0)) ||
+          die "GRUB initrd-fallback compatibility block is unproven, repeated, or misplaced"
+        initrd_block_state=1
+        continue
+        ;;
+    esac
+
+    # shellcheck disable=SC2016 # These are literal GRUB variables.
+    case "$compact" in
+      'if[-f${config_directory}/grubenv];then' | 'if[-f$config_directory/grubenv];then')
+        ((GRUB_ENV_CONTROL_STATE_SAFE == 1 && load_count == 0 && if_depth == 0 && function_depth == 0 && environment_guard_depth == 0 && config_directory_load_seen == 0 && boot_block_seen == 0)) ||
+          die "GRUB config-directory environment load is nested, repeated, or misplaced"
+        config_directory_load_state=1
+        continue
+        ;;
+      'if[-s$prefix/grubenv];then' | 'if[-s${prefix}/grubenv];then')
+        ((if_depth == 0 && function_depth == 0 && environment_guard_depth == 0 && boot_block_seen == 0)) ||
+          die "GRUB environment load guard is nested or ambiguous"
+        if_depth=1
+        environment_guard_depth=1
+        continue
+        ;;
+    esac
+
+    if [[ "$line" =~ ^[[:space:]]*load_env([[:space:]]|$) ]]; then
+      ((function_depth == 0 && boot_block_seen == 0)) ||
+        die "GRUB environment load is inside a function or follows the one-shot block"
+      ((if_depth == 0 || (environment_guard_depth == 1 && if_depth == 1))) ||
+        die "GRUB environment load is inside an unrecognized conditional"
+      load_count=$((load_count + 1))
+      ((load_count == 1)) || die "GRUB config loads environment variables more than once"
+      grub_env_command_targets_expected "$line" ||
+        die "GRUB config loads a different environment block than $GRUB_ENV"
+      IFS=$' \t' read -r -a words <<<"$line"
+      load_has_whitelist=0
+      load_has_next=0
+      for ((index = 1; index < ${#words[@]}; index++)); do
+        case "${words[index]}" in
+          -f | --file)
+            index=$((index + 1))
+            ;;
+          --file=*) ;;
+          *)
+            load_has_whitelist=1
+            word="${words[index]%;}"
+            [[ "$word" == "next_entry" ]] && load_has_next=1
+            ;;
+        esac
+      done
+      if ((load_has_whitelist == 0 || load_has_next == 1)); then
+        load_seen=1
+      else
+        die "GRUB environment load whitelist excludes next_entry"
+      fi
+      continue
+    fi
+
+    # shellcheck disable=SC2016 # These are literal GRUB variables.
+    case "$compact" in
+      'if[${next_entry}];then' | 'if[$next_entry];then')
+        ((load_count == 1 && if_depth == 0 && function_depth == 0 && boot_block_state == 0 && boot_block_seen == 0)) ||
+          die "GRUB next_entry one-shot block is nested, repeated, or ambiguous"
+        boot_block_state=1
+        continue
+        ;;
+    esac
+
+    if [[ "$line" =~ ^[[:space:]]*if([[:space:]]|$) ]]; then
+      if_depth=$((if_depth + 1))
+    elif [[ "$line" =~ ^[[:space:]]*fi([[:space:]]|$) ]]; then
+      ((if_depth > 0)) || die "GRUB config contains an unmatched fi before its menu entries"
+      if ((environment_guard_depth == if_depth)); then
+        environment_guard_depth=0
+      fi
+      if_depth=$((if_depth - 1))
+    elif [[ "$line" =~ ^[[:space:]]*menuentry([[:space:]]|$) ]] && ((boot_block_seen == 0)); then
+      die "GRUB menu entries appear before a proven next_entry one-shot block"
+    fi
+    if [[ "$line" =~ (^|[^A-Za-z0-9_])next_entry([^A-Za-z0-9_]|$) ]]; then
+      die "GRUB config references next_entry outside its one proven load/select/clear sequence"
+    fi
+  done <"$GRUB_CONFIG"
+
+  ((load_seen == 1 && load_count == 1)) || die "GRUB config does not load next_entry exactly once from its expected environment block"
+  ((function_depth == 0)) || die "GRUB config contains an unterminated function before its menu entries"
+  ((config_directory_load_state == 0 && external_block_state == 0 && initrd_block_state == 0)) ||
+    die "GRUB config contains an incomplete environment compatibility block"
+  ((boot_block_seen == 1 && boot_block_state == 0)) ||
+    die "GRUB config lacks one complete top-level next_entry select-and-clear block"
+}
+
+verify_persistent_default_safety() {
+  local environment_output=""
+  local saved_entry=""
+  local line=""
+  local compact=""
+  local value=""
+  local default_count=0
+  local uses_saved_entry=0
+  local boot_counter_seen_before_fallback=0
+  local fallback_section_state=0
+  local fallback_section_seen=0
+  local fallback_command_state=0
+
+  environment_output="$("$GRUB_EDITENV" "$GRUB_ENV" list 2>/dev/null)" ||
+    die "could not inspect GRUB's persistent default state"
+  saved_entry="$(awk -F= '$1 == "saved_entry" { sub(/^[^=]*=/, ""); print; exit }' <<<"$environment_output")"
+
+  while IFS= read -r line; do
+    if [[ "$line" == "### BEGIN /etc/grub.d/08_fallback_counting ###" ]]; then
+      ((fallback_section_state == 0 && fallback_section_seen == 0)) ||
+        die "GRUB fallback-counting section is repeated or nested"
+      ! grep -Eq '^boot_counter=.' <<<"$environment_output" ||
+        die "GRUB has an active boot counter that can replace its persistent default; complete a normal boot before retrying"
+      ((boot_counter_seen_before_fallback == 0)) ||
+        die "GRUB references boot_counter before its audited fallback-counting section"
+      fallback_section_state=1
+      fallback_command_state=0
+      continue
+    fi
+    if ((fallback_section_state == 1)); then
+      if [[ "$line" == "### END /etc/grub.d/08_fallback_counting ###" ]]; then
+        ((fallback_command_state == 10)) || die "GRUB fallback-counting section is incomplete"
+        fallback_section_state=0
+        fallback_section_seen=1
+        continue
+      fi
+      [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+      [[ "$line" != *'#'* ]] || die "GRUB fallback-counting section contains an inline comment"
+      compact="${line//[[:space:]]/}"
+      compact="${compact//\"/}"
+      compact="${compact//\'/}"
+      # This exact block can select index 1 only while boot_counter is set.
+      # Its variable was proven absent before the block, so that branch is
+      # inactive and adding our later 40_omarchy generator cannot activate it.
+      # shellcheck disable=SC2016 # These are literal GRUB variables.
+      case "$fallback_command_state:$compact" in
+        '0:insmodincrement') fallback_command_state=1 ;;
+        '1:if[-n${boot_counter}-a${boot_success}=0];then' | '1:if[-n$boot_counter-a$boot_success=0];then') fallback_command_state=2 ;;
+        '2:if[${boot_counter}=0-o${boot_counter}=-1];then' | '2:if[$boot_counter=0-o$boot_counter=-1];then') fallback_command_state=3 ;;
+        '3:setdefault=1') fallback_command_state=4 ;;
+        '4:setboot_counter=-1') fallback_command_state=5 ;;
+        '5:else') fallback_command_state=6 ;;
+        '6:decrementboot_counter') fallback_command_state=7 ;;
+        '7:fi') fallback_command_state=8 ;;
+        '8:save_envboot_counter') fallback_command_state=9 ;;
+        '9:fi') fallback_command_state=10 ;;
+        *) die "GRUB fallback-counting section differs from the audited Enterprise Linux sequence" ;;
+      esac
+      continue
+    fi
+
+    if [[ "$line" == "### END /etc/grub.d/08_fallback_counting ###" ]]; then
+      die "GRUB fallback-counting section ends without a matching beginning"
+    fi
+    if ((fallback_section_seen == 0)); then
+      value="${line%%#*}"
+      [[ "$value" =~ (^|[^A-Za-z0-9_])boot_counter([^A-Za-z0-9_]|$) ]] && boot_counter_seen_before_fallback=1
+    fi
+
+    [[ "$line" =~ ^[[:space:]]*set[[:space:]]+default= ]] || continue
+    default_count=$((default_count + 1))
+    value="${line#*=}"
+    value="${value%;}"
+    value="${value#\"}"
+    value="${value%\"}"
+    value="${value#\'}"
+    value="${value%\'}"
+    # shellcheck disable=SC2016 # These are literal GRUB variables.
+    case "$value" in
+      '${next_entry}' | '$next_entry') ;;
+      '${saved_entry}' | '$saved_entry')
+        uses_saved_entry=1
+        ;;
+      0) ;;
+      "$ENTRY_ID")
+        die "GRUB's persistent default is already $ENTRY_ID; refusing to make the installer a persistent boot target"
+        ;;
+      *'>'* | *[!0-9]*)
+        [[ "$value" =~ ^[A-Za-z0-9_][A-Za-z0-9_.:+-]*$ ]] ||
+          die "GRUB uses an ambiguous persistent default expression: $value"
+        ;;
+      *)
+        die "GRUB uses an index-based persistent default ($value) that could change meaning when entries are added"
+        ;;
+    esac
+  done <"$GRUB_CONFIG"
+
+  ((fallback_section_state == 0)) || die "GRUB fallback-counting section has no end marker"
+  ((default_count >= 1)) || die "GRUB config does not expose a persistent default selection"
+  if ((uses_saved_entry == 1)) && [[ -n "$saved_entry" && "$saved_entry" != 0 ]]; then
+    [[ "$saved_entry" != "$ENTRY_ID" ]] ||
+      die "GRUB saved_entry is $ENTRY_ID; refusing to make the installer a persistent boot target"
+    [[ "$saved_entry" =~ ^[A-Za-z0-9_][A-Za-z0-9_.:+-]*$ && ! "$saved_entry" =~ ^[0-9]+$ ]] ||
+      die "GRUB saved_entry is index-based or ambiguous ($saved_entry); adding a menu entry could change its meaning"
+  fi
+}
+
+preflight_host() {
+  need sync
+  detect_grub_tools
+  resolve_grub_config
+  verify_active_uefi_grub
+  revalidate_boot_targets
+
+  log "host     $OS_NAME ($(uname -m), $BOOT_MODE)"
+  log "GRUB     $GRUB_PREFIX -> $GRUB_CONFIG"
+  log "grubenv  $GRUB_ENV"
+}
+
+early_platform_preflight() {
+  local architecture=""
+  local secure_boot=""
+
+  architecture="$(uname -m)"
+  [[ "$architecture" == "x86_64" ]] || die "Omarchy jump currently supports x86_64 only (found $architecture)"
+  verify_real_host_context
+  if ((USB_MODE == 0)); then
+    [[ ! -d /ostree && ! -e /run/ostree-booted ]] || die "OSTree/bootc hosts are not supported by GRUB mode; rerun with --usb"
+  fi
+
+  if [[ -d /sys/firmware/efi ]]; then
+    BOOT_MODE="UEFI"
+  else
+    BOOT_MODE="BIOS"
+  fi
+  [[ "$BOOT_MODE" == "UEFI" ]] ||
+    die "legacy BIOS hosts are not supported until their boot-disk detection and boot path pass destructive QEMU tests"
+
+  secure_boot="$(secure_boot_state)"
+  case "$secure_boot" in
+    disabled) ;;
+    enabled)
+      die "Secure Boot is enabled, but the current official Omarchy ISO boot chain is unsigned. A firmware or MOK password cannot authorize it. No boot state was changed; use firmware setup to disable Secure Boot only after reviewing disk-encryption recovery requirements."
+      ;;
+    *)
+      die "Secure Boot state could not be proven disabled. No boot state was changed; inspect mokutil and UEFI SecureBoot variables before retrying."
+      ;;
+  esac
+
+  resolve_active_uefi_boot_disk
+}
+
+validate_https_url() {
+  local url="$1"
+  local description="$2"
+
+  [[ "$url" == https://* ]] || die "$description must use HTTPS"
+  [[ "$url" != *[[:space:]]* && "$url" != *\"* && "$url" != *"'"* && "$url" != *\\* ]] ||
+    die "$description contains unsupported characters"
+}
+
+download_https() {
+  local url="$1"
+  local destination="$2"
+  local max_bytes="$3"
+  local description="$4"
+
+  validate_https_url "$url" "download URL"
+  if ! curl --fail --location --show-error --silent \
+    --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    --retry 4 --retry-delay 2 --connect-timeout 20 \
+    --max-filesize "$max_bytes" --output "$destination" -- "$url"; then
+    die "$description download failed or exceeded its ${max_bytes}-byte safety limit: $url"
+  fi
+  validate_artifact_size "$destination" "$max_bytes" "downloaded $description"
+}
+
+available_staging_bytes() {
+  local available=""
+
+  available="$(df -B1 --output=avail "$IMAGE_DIR" | awk 'NR == 2 { print $1; exit }')" ||
+    die "could not determine free staging space"
+  [[ "$available" =~ ^[0-9]+$ ]] || die "could not parse free staging space"
+  printf '%s\n' "$available"
+}
+
+reserve_staging_space() {
+  local artifact_bytes="$1"
+  local available=""
+  local required=""
+  local blocks=""
+
+  [[ -z "$STAGING_RESERVE_FILE" ]] || die "internal error: staging reserve already exists"
+  available="$(available_staging_bytes)"
+  required=$((artifact_bytes + STAGING_RESERVE_BYTES + STAGING_OVERHEAD_BYTES))
+  ((available >= required)) ||
+    die "insufficient free space in $IMAGE_DIR: need at least $required bytes including the emergency reserve; have $available"
+
+  STAGING_RESERVE_FILE="$(mktemp "$IMAGE_DIR/.emergency-reserve.XXXXXX")" ||
+    die "could not create the staging emergency reserve"
+  TEMP_PATHS+=("$STAGING_RESERVE_FILE")
+  chmod 0600 "$STAGING_RESERVE_FILE" || die "could not secure the staging emergency reserve"
+  fallocate -l "$STAGING_RESERVE_BYTES" -- "$STAGING_RESERVE_FILE" ||
+    die "could not preallocate the staging emergency reserve"
+  blocks="$(stat -c '%b' -- "$STAGING_RESERVE_FILE")" || die "could not inspect the staging emergency reserve"
+  [[ "$blocks" =~ ^[0-9]+$ ]] || die "could not verify the staging emergency reserve"
+  ((blocks * 512 >= STAGING_RESERVE_BYTES)) || die "the staging filesystem did not fully allocate the emergency reserve"
+}
+
+release_staging_reserve() {
+  [[ -n "$STAGING_RESERVE_FILE" ]] || return 0
+  rm -f -- "$STAGING_RESERVE_FILE" || die "could not release the staging emergency reserve"
+  sync -f "$IMAGE_DIR" || die "could not durably release the staging emergency reserve"
+  STAGING_RESERVE_FILE=""
+}
+
+validate_artifact_size() {
+  local path="$1"
+  local max_bytes="$2"
+  local description="$3"
+  local bytes=""
+
+  [[ -f "$path" && ! -L "$path" ]] || die "$description is missing or unsafe: $path"
+  bytes="$(stat -c '%s' -- "$path")" || die "could not inspect $description size"
+  [[ "$bytes" =~ ^[0-9]+$ && "$bytes" -gt 0 ]] || die "$description is empty or has an invalid size"
+  ((bytes <= max_bytes)) || die "$description exceeds the ${max_bytes}-byte safety limit"
+}
+
+validate_release_key() {
+  local shown_fingerprint=""
+  local key_home=""
+
+  [[ -f "$RELEASE_KEY" && ! -L "$RELEASE_KEY" ]] || die "release key is missing or unsafe: $RELEASE_KEY"
+  [[ "$RELEASE_FINGERPRINT" =~ ^[A-F0-9]{40}$ ]] || die "invalid pinned release fingerprint"
+  key_home="$(mktemp -d /tmp/omarchy-jump-key.XXXXXX)" || die "could not create a private release-key inspection directory"
+  chmod 0700 "$key_home" || die "could not secure the release-key inspection directory"
+  TEMP_PATHS+=("$key_home")
+  shown_fingerprint="$(gpg --batch --no-options --homedir "$key_home" --with-colons \
+    --import-options show-only --import "$RELEASE_KEY" 2>/dev/null |
+    awk -F: '$1 == "fpr" { print $10; exit }')" || die "could not inspect the bundled release key"
+  [[ "$shown_fingerprint" == "$RELEASE_FINGERPRINT" ]] ||
+    die "release key fingerprint mismatch (expected $RELEASE_FINGERPRINT, found ${shown_fingerprint:-none})"
+  rm -rf --one-file-system -- "$key_home"
+}
+
+verify_signature() {
+  local iso="$1"
+  local signature="$2"
+  local gnupg_home=""
+  local status_file=""
+
+  [[ -f "$iso" && ! -L "$iso" ]] || die "ISO is missing or unsafe: $iso"
+  [[ -f "$signature" && ! -L "$signature" ]] || die "signature is missing or unsafe: $signature"
+  validate_artifact_size "$iso" "$MAX_ISO_BYTES" "ISO"
+  validate_artifact_size "$signature" "$MAX_SIGNATURE_BYTES" "detached signature"
+  validate_release_key
+
+  gnupg_home="$(mktemp -d "$STATE_DIR/gnupg.XXXXXX")" || die "could not create signature-verification keyring"
+  chmod 0700 "$gnupg_home" || die "could not secure signature-verification keyring"
+  TEMP_PATHS+=("$gnupg_home")
+  status_file="$(mktemp "$STATE_DIR/gpg-status.XXXXXX")" || die "could not create signature-verification status file"
+  TEMP_PATHS+=("$status_file")
+
+  gpg --batch --no-options --homedir "$gnupg_home" --import "$RELEASE_KEY" >/dev/null 2>&1 ||
+    die "could not import the bundled release key into the private verification keyring"
+  if ! gpgv --status-fd 1 --keyring "$gnupg_home/pubring.kbx" -- "$signature" "$iso" >"$status_file" 2>/dev/null; then
+    die "ISO signature verification failed"
+  fi
+  grep -Fq "[GNUPG:] VALIDSIG $RELEASE_FINGERPRINT " "$status_file" ||
+    die "ISO was not signed by the pinned Omarchy release key"
+}
+
+copy_regular_file() {
+  local source="$1"
+  local destination="$2"
+  local max_bytes="$3"
+  local description="$4"
+
+  [[ -f "$source" && ! -L "$source" ]] || die "not a regular non-symlink file: $source"
+  validate_artifact_size "$source" "$max_bytes" "$description source"
+  if ! head -c "$((max_bytes + 1))" -- "$source" >"$destination"; then
+    die "could not copy bounded $description into staging storage"
+  fi
+  chmod 0600 "$destination" || die "could not secure staged $description"
+  validate_artifact_size "$destination" "$max_bytes" "staged $description"
+  sync -f "$destination" || die "could not durably stage $description"
+}
+
+stage_local_iso() {
+  local source=""
+  local signature=""
+  local iso_temp=""
+  local signature_temp=""
+  local final_iso=""
+  local final_signature=""
+  local source_bytes=""
+  local signature_bytes=""
+
+  source="$(readlink -f -- "$ISO_SOURCE")"
+  [[ -n "$source" && -f "$source" && ! -L "$ISO_SOURCE" ]] || die "ISO not found or is a symlink: $ISO_SOURCE"
+
+  if ((SIGNATURE_OPTION_SET == 1)); then
+    signature="$(readlink -f -- "$SIGNATURE_SOURCE")"
+  else
+    signature="${source}.sig"
+  fi
+  [[ -f "$signature" && ! -L "$signature" ]] ||
+    die "detached signature not found: $signature (use --signature PATH)"
+  validate_artifact_size "$source" "$MAX_ISO_BYTES" "local ISO"
+  validate_artifact_size "$signature" "$MAX_SIGNATURE_BYTES" "local detached signature"
+  source_bytes="$(stat -c '%s' -- "$source")"
+  signature_bytes="$(stat -c '%s' -- "$signature")"
+  reserve_staging_space "$((source_bytes + signature_bytes))"
+
+  iso_temp="$(mktemp "$IMAGE_DIR/.local-iso.XXXXXX")"
+  signature_temp="$(mktemp "$IMAGE_DIR/.local-sig.XXXXXX")"
+  TEMP_PATHS+=("$iso_temp" "$signature_temp")
+  log "copying local ISO into root-owned staging storage"
+  copy_regular_file "$source" "$iso_temp" "$MAX_ISO_BYTES" "ISO"
+  copy_regular_file "$signature" "$signature_temp" "$MAX_SIGNATURE_BYTES" "detached signature"
+  verify_signature "$iso_temp" "$signature_temp"
+  ISO_SHA256="$(sha256sum -- "$iso_temp" | awk '{ print $1 }')"
+  final_iso="$IMAGE_DIR/omarchy-${ISO_SHA256:0:16}.iso"
+  final_signature="${final_iso}.sig"
+
+  if [[ -f "$final_iso" && -f "$final_signature" ]]; then
+    verify_signature "$final_iso" "$final_signature"
+    rm -f -- "$iso_temp" "$signature_temp"
+  else
+    mv -fT -- "$iso_temp" "$final_iso"
+    mv -fT -- "$signature_temp" "$final_signature"
+    chmod 0600 "$final_iso" "$final_signature"
+    sync -f "$final_iso"
+    sync -f "$final_signature"
+    sync -f "$IMAGE_DIR"
+  fi
+  STAGED_ISO="$final_iso"
+}
+
+stage_downloaded_iso() {
+  local iso_temp=""
+  local signature_temp=""
+  local url_name=""
+  local final_iso=""
+  local final_signature=""
+  local available=""
+  local iso_download_limit=""
+
+  validate_https_url "$ISO_URL" "ISO URL"
+  validate_https_url "$SIGNATURE_URL" "signature URL"
+  url_name="${ISO_URL%%\?*}"
+  url_name="${url_name##*/}"
+  [[ "$url_name" =~ ^omarchy-[A-Za-z0-9._-]+\.iso$ ]] || die "ISO URL must end in a safe omarchy-*.iso filename"
+  final_iso="$IMAGE_DIR/$url_name"
+  final_signature="${final_iso}.sig"
+
+  if [[ -f "$final_iso" && -f "$final_signature" ]]; then
+    log "verifying cached ISO: $final_iso"
+    verify_signature "$final_iso" "$final_signature"
+  else
+    reserve_staging_space "$((MAX_SIGNATURE_BYTES + STAGING_OVERHEAD_BYTES))"
+    available="$(available_staging_bytes)"
+    ((available > MAX_SIGNATURE_BYTES + STAGING_OVERHEAD_BYTES)) ||
+      die "insufficient free staging space after creating the emergency reserve"
+    iso_download_limit=$((available - MAX_SIGNATURE_BYTES - STAGING_OVERHEAD_BYTES))
+    ((iso_download_limit <= MAX_ISO_BYTES)) || iso_download_limit="$MAX_ISO_BYTES"
+    iso_temp="$(mktemp "$IMAGE_DIR/.download-iso.XXXXXX")"
+    signature_temp="$(mktemp "$IMAGE_DIR/.download-sig.XXXXXX")"
+    TEMP_PATHS+=("$iso_temp" "$signature_temp")
+    chmod 0600 "$iso_temp" "$signature_temp"
+    log "downloading signed ISO: $ISO_URL"
+    download_https "$ISO_URL" "$iso_temp" "$iso_download_limit" "ISO"
+    download_https "$SIGNATURE_URL" "$signature_temp" "$MAX_SIGNATURE_BYTES" "detached signature"
+    verify_signature "$iso_temp" "$signature_temp"
+    mv -fT -- "$iso_temp" "$final_iso"
+    mv -fT -- "$signature_temp" "$final_signature"
+    chmod 0600 "$final_iso" "$final_signature"
+    sync -f "$final_iso"
+    sync -f "$final_signature"
+    sync -f "$IMAGE_DIR"
+  fi
+
+  STAGED_ISO="$final_iso"
+  ISO_SHA256="$(sha256sum -- "$STAGED_ISO" | awk '{ print $1 }')"
+}
+
+stage_and_verify_iso() {
+  need df
+  need fallocate
+  need gpg
+  need gpgv
+  need head
+  need sha256sum
+
+  if ((ISO_OPTION_SET == 1)); then
+    stage_local_iso
+  else
+    need curl
+    stage_downloaded_iso
+  fi
+  release_staging_reserve
+
+  [[ "$ISO_SHA256" =~ ^[a-f0-9]{64}$ ]] || die "could not calculate ISO SHA-256"
+  log "verified  signed by Omarchy release key $RELEASE_FINGERPRINT"
+  log "SHA-256  $ISO_SHA256"
+  log "staged    $STAGED_ISO"
+}
+
+safe_iso_path() {
+  local path="$1"
+
+  [[ "$path" =~ ^/[A-Za-z0-9._+/-]+$ && "$path" != *".."* ]]
+}
+
+parse_loopback_config() {
+  local config="$ISO_MOUNT/boot/grub/loopback.cfg"
+  local linux_line=""
+  local initrd_line=""
+  local tokens=()
+  local token=""
+  local basedir=""
+  local root_image=""
+
+  [[ -f "$config" ]] || die "signed ISO lacks /boot/grub/loopback.cfg"
+
+  linux_line="$(awk '
+    /^[[:space:]]*menuentry[[:space:]]/ {
+      wanted = ($0 ~ /--id[[:space:]]+[\047\042]archlinux[\047\042]/)
+    }
+    wanted && /^[[:space:]]*linux(efi)?[[:space:]]/ {
+      sub(/^[[:space:]]+/, "")
+      print
+      exit
+    }
+  ' "$config")"
+  initrd_line="$(awk '
+    /^[[:space:]]*menuentry[[:space:]]/ {
+      wanted = ($0 ~ /--id[[:space:]]+[\047\042]archlinux[\047\042]/)
+    }
+    wanted && /^[[:space:]]*initrd(efi)?[[:space:]]/ {
+      sub(/^[[:space:]]+/, "")
+      print
+      exit
+    }
+  ' "$config")"
+
+  [[ -n "$linux_line" && -n "$initrd_line" ]] || die "could not find the official archlinux loopback entry"
+  IFS=' ' read -r -a tokens <<<"$linux_line"
+  [[ "${tokens[0]}" == "linux" || "${tokens[0]}" == "linuxefi" ]] || die "unexpected loopback kernel command"
+  ((${#tokens[@]} >= 3)) || die "loopback kernel command is incomplete"
+  KERNEL_PATH="${tokens[1]}"
+  safe_iso_path "$KERNEL_PATH" || die "unsafe kernel path in signed ISO: $KERNEL_PATH"
+  [[ -f "$ISO_MOUNT$KERNEL_PATH" ]] || die "kernel is missing from signed ISO: $KERNEL_PATH"
+
+  ISO_KERNEL_ARGS=()
+  for token in "${tokens[@]:2}"; do
+    case "$token" in
+      img_dev=* | img_loop=* | img_flags=* | copytoram=* | earlymodules=*)
+        continue
+        ;;
+    esac
+    [[ "$token" =~ ^[A-Za-z0-9_.:+,/@%=-]+$ ]] || die "unsupported kernel argument in signed ISO: $token"
+    ISO_KERNEL_ARGS+=("$token")
+    if [[ "$token" == archisobasedir=* ]]; then
+      basedir="${token#*=}"
+    fi
+  done
+  [[ "$basedir" =~ ^[A-Za-z0-9._+-]+$ ]] || die "signed ISO lacks a safe archisobasedir argument"
+
+  IFS=' ' read -r -a tokens <<<"$initrd_line"
+  [[ "${tokens[0]}" == "initrd" || "${tokens[0]}" == "initrdefi" ]] || die "unexpected loopback initrd command"
+  ((${#tokens[@]} >= 2)) || die "loopback initrd command is incomplete"
+  INITRD_PATHS=()
+  for token in "${tokens[@]:1}"; do
+    safe_iso_path "$token" || die "unsafe initrd path in signed ISO: $token"
+    [[ -f "$ISO_MOUNT$token" ]] || die "initrd is missing from signed ISO: $token"
+    INITRD_PATHS+=("$token")
+  done
+
+  root_image="$(find "$ISO_MOUNT/$basedir" -type f \( -name 'airootfs.sfs' -o -name 'airootfs.erofs' \) -printf '%s\t%p\n' 2>/dev/null | sort -nr | head -n 1)"
+  [[ -n "$root_image" ]] || die "could not find the live root image under /$basedir"
+  ROOT_IMAGE_BYTES="${root_image%%$'\t'*}"
+  [[ "$ROOT_IMAGE_BYTES" =~ ^[0-9]+$ && "$ROOT_IMAGE_BYTES" -gt 0 ]] || die "invalid live root image size"
+}
+
+inspect_signed_iso() {
+  ISO_MOUNT="$(mktemp -d "$STATE_DIR/iso-mount.XXXXXX")"
+  mount -o loop,ro,nodev,nosuid,noexec -- "$STAGED_ISO" "$ISO_MOUNT"
+  parse_loopback_config
+  umount -- "$ISO_MOUNT"
+  rmdir -- "$ISO_MOUNT"
+  ISO_MOUNT=""
+}
+
+check_ram() {
+  local mem_kib=""
+  local required_kib=""
+  local mem_gib=""
+  local required_gib=""
+
+  mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo)"
+  [[ "$mem_kib" =~ ^[0-9]+$ ]] || die "could not read total RAM"
+  required_kib=$(((ROOT_IMAGE_BYTES + 1023) / 1024 + 2 * 1024 * 1024))
+  mem_gib="$(awk -v kib="$mem_kib" 'BEGIN { printf "%.1f", kib / 1024 / 1024 }')"
+  required_gib="$(awk -v kib="$required_kib" 'BEGIN { printf "%.1f", kib / 1024 / 1024 }')"
+  if ((mem_kib <= required_kib)); then
+    show_usb_candidates >&2
+    die "copy-to-RAM needs more than ${required_gib} GiB for this ISO; host has ${mem_gib} GiB. A USB drive cannot act as RAM. To create boot media instead, rerun with --usb /dev/disk/by-id/usb-DEVICE."
+  fi
+  log "RAM       ${mem_gib} GiB (minimum for this ISO: >${required_gib} GiB)"
+}
+
+show_usb_candidates() {
+  local stable_path=""
+  local device=""
+  local details=""
+
+  warn "stable whole-USB paths to inspect (the selected disk must be empty):"
+  shopt -s nullglob
+  for stable_path in /dev/disk/by-id/usb-*; do
+    [[ "$stable_path" == *-part[0-9]* ]] && continue
+    device="$(readlink -f -- "$stable_path")"
+    details="$(lsblk -dn -o SIZE,MODEL,SERIAL,TRAN,RM,TYPE,MOUNTPOINTS -- "$device" 2>/dev/null || true)"
+    [[ "$details" == *" usb "* && "$details" == *" 1 disk"* ]] || continue
+    printf '  %s -> %s %s\n' "$stable_path" "$device" "$details"
+  done
+  shopt -u nullglob
+}
+
+device_contains_source() {
+  local device="$1"
+  local source="$2"
+  local canonical_source=""
+  local source_output=""
+  local ancestors_output=""
+  local ancestor=""
+
+  source="${source%%\[*}"
+  if [[ "$source" != /dev/* ]]; then
+    [[ -e "$source" ]] || return 2
+    source_output="$(findmnt -n -o SOURCE --target "$source" 2>/dev/null)" || return 2
+    source="${source_output%%\[*}"
+  fi
+  canonical_source="$(readlink -f -- "$source")" || return 2
+  [[ -b "$canonical_source" ]] || return 2
+  ancestors_output="$(lsblk -srpno NAME -- "$canonical_source" 2>/dev/null)" || return 2
+  [[ -n "$ancestors_output" ]] || return 2
+  while IFS= read -r ancestor; do
+    [[ -n "$ancestor" ]] || continue
+    ancestor="$(readlink -f -- "$ancestor")" || return 2
+    [[ "$ancestor" == "$device" ]] && return 0
+  done <<<"$ancestors_output"
+  return 1
+}
+
+verify_usb_device() {
+  local requested="$1"
+  local require_empty="$2"
+  local device=""
+  local type=""
+  local transport=""
+  local removable=""
+  local readonly=""
+  local mounted=""
+  local protected_path=""
+  local protected_source=""
+  local swap_source=""
+  local usb_properties=""
+  local serial=""
+  local block_node=""
+  local block_name=""
+  local block_nodes_output=""
+  local block_nodes=()
+  local block_fstype=""
+  local signatures=""
+  local relationship_status=0
+  local btrfs_dev_file=""
+  local btrfs_dev=""
+  local block_dev=""
+  local holders=()
+
+  VERIFIED_USB_DEVICE=""
+  [[ "$require_empty" == 0 || "$require_empty" == 1 ]] || die "internal error: invalid USB emptiness policy"
+  [[ "$requested" == /dev/disk/by-id/usb-* ]] || die "--usb requires a stable /dev/disk/by-id/usb-* whole-disk path"
+  device="$(readlink -f -- "$requested")" || die "could not resolve USB target: $requested"
+  [[ -b "$device" ]] || die "USB target is not a block device: $requested"
+
+  type="$(lsblk -dn -o TYPE -- "$device" 2>/dev/null)" || die "could not read USB device type: $device"
+  transport="$(lsblk -dn -o TRAN -- "$device" 2>/dev/null)" || die "could not read USB transport: $device"
+  removable="$(lsblk -dn -o RM -- "$device" 2>/dev/null)" || die "could not read USB removable flag: $device"
+  readonly="$(lsblk -dn -o RO -- "$device" 2>/dev/null)" || die "could not read USB read-only flag: $device"
+  [[ "$type" == "disk" ]] || die "USB target must be a whole disk, not a partition: $device"
+  [[ "$transport" == "usb" && "$removable" == 1 ]] ||
+    die "refusing non-USB or non-removable target: $device (TRAN=${transport:-unknown}, RM=${removable:-unknown})"
+  [[ "$readonly" == 0 ]] || die "USB target is read-only: $device"
+
+  need udevadm
+  usb_properties="$(udevadm info --query=property --name "$device" 2>/dev/null)" || die "could not read USB identity: $device"
+  grep -Fqx 'ID_BUS=usb' <<<"$usb_properties" || die "udev does not identify the target as USB: $device"
+  serial="$(awk -F= '$1 == "ID_SERIAL_SHORT" { print $2; exit }' <<<"$usb_properties")"
+  [[ -n "$serial" ]] || die "USB target has no stable serial identity: $device"
+
+  [[ -n "$ACTIVE_BOOT_DISK" ]] || die "active UEFI boot disk was not resolved; USB target safety cannot be proven"
+  [[ "$device" != "$ACTIVE_BOOT_DISK" ]] || die "refusing to overwrite the disk containing the active UEFI bootloader: $device"
+
+  block_nodes_output="$(lsblk -nrpo NAME -- "$device" 2>/dev/null)" || die "could not enumerate USB disk and partitions: $device"
+  mapfile -t block_nodes <<<"$block_nodes_output"
+  ((${#block_nodes[@]} >= 1)) || die "USB target enumeration returned no block devices: $device"
+  [[ "$(readlink -f -- "${block_nodes[0]}")" == "$device" ]] || die "USB target enumeration did not start at the selected whole disk"
+
+  for block_node in "${block_nodes[@]}"; do
+    [[ -n "$block_node" ]] || die "USB target enumeration returned an empty block-device name"
+    block_name="${block_node##*/}"
+    holders=()
+    shopt -s nullglob
+    holders=("/sys/class/block/$block_name/holders/"*)
+    shopt -u nullglob
+    ((${#holders[@]} == 0)) || die "USB target or a child partition participates in another block-storage stack: $block_node"
+  done
+
+  shopt -s nullglob
+  for btrfs_dev_file in /sys/fs/btrfs/*/devices/*/dev; do
+    btrfs_dev="$(<"$btrfs_dev_file")" || die "could not inspect active Btrfs membership: $btrfs_dev_file"
+    [[ "$btrfs_dev" =~ ^[0-9]+:[0-9]+$ ]] || die "invalid active Btrfs device identity: $btrfs_dev_file"
+    for block_node in "${block_nodes[@]}"; do
+      block_name="${block_node##*/}"
+      block_dev="$(<"/sys/class/block/$block_name/dev")" || die "could not inspect block identity for $block_node"
+      [[ "$block_dev" != "$btrfs_dev" ]] ||
+        die "USB target participates in an active Btrfs filesystem: $block_node"
+    done
+  done
+  shopt -u nullglob
+
+  while IFS=$' \t' read -r swap_source _; do
+    [[ "$swap_source" == "Filename" ]] && continue
+    if device_contains_source "$device" "$swap_source"; then
+      die "USB target contains active swap; disable it first: $device"
+    else
+      relationship_status=$?
+      ((relationship_status == 1)) || die "could not compare USB target with active swap $swap_source"
+    fi
+  done </proc/swaps
+
+  mounted="$(lsblk -nrpo MOUNTPOINTS -- "$device" 2>/dev/null | tr -d '[:space:]')" ||
+    die "could not inspect USB mount state: $device"
+  [[ -z "$mounted" ]] || die "USB target or one of its partitions is mounted; unmount it first: $device"
+
+  for protected_path in / /boot /boot/efi /home "$SCRIPT_DIR" "$STATE_DIR" "$STAGED_ISO"; do
+    [[ -e "$protected_path" ]] || continue
+    protected_source="$(findmnt -n -o SOURCE --target "$protected_path" 2>/dev/null)" ||
+      die "could not resolve protected storage path: $protected_path"
+    [[ -n "$protected_source" ]] || die "protected storage path has no source: $protected_path"
+    if device_contains_source "$device" "$protected_source"; then
+      die "refusing to overwrite $device because it backs $protected_path"
+    else
+      relationship_status=$?
+      ((relationship_status == 1)) || die "could not compare USB target with storage backing $protected_path"
+    fi
+  done
+
+  if ((require_empty == 1)); then
+    ((${#block_nodes[@]} == 1)) ||
+      die "USB target is not empty: remove its partitions with a disk utility, then reconnect it"
+    for block_node in "${block_nodes[@]}"; do
+      block_fstype="$(lsblk -dn -o FSTYPE -- "$block_node" 2>/dev/null)" ||
+        die "could not inspect filesystem signatures on $block_node"
+      [[ -z "$block_fstype" ]] || die "USB target is not empty ($block_node contains $block_fstype)"
+      signatures="$(wipefs --no-act --noheadings --output TYPE -- "$block_node" 2>/dev/null)" ||
+        die "could not inspect on-disk signatures on $block_node"
+      [[ -z "${signatures//[[:space:]]/}" ]] ||
+        die "USB target is not empty ($block_node contains an on-disk signature)"
+    done
+  fi
+
+  VERIFIED_USB_DEVICE="$device"
+}
+
+usb_identity_tuple() {
+  local stable_path="$1"
+  local device="$2"
+  local properties=""
+  local serial=""
+  local id_path=""
+  local sysfs_path=""
+  local stable_device=""
+  local device_number=""
+  local device_bytes=""
+
+  stable_device="$(readlink -f -- "$stable_path")" || return 1
+  [[ "$stable_device" == "$device" ]] || return 1
+  properties="$(udevadm info --query=property --name "$device" 2>/dev/null)" || return 1
+  serial="$(awk -F= '$1 == "ID_SERIAL_SHORT" { print $2; exit }' <<<"$properties")"
+  id_path="$(awk -F= '$1 == "ID_PATH" { print $2; exit }' <<<"$properties")"
+  [[ -n "$serial" && -n "$id_path" ]] || return 1
+  sysfs_path="$(readlink -f -- "/sys/class/block/${device##*/}/device")" || return 1
+  device_number="$(stat -c '%t:%T' -- "$device")" || return 1
+  device_bytes="$(blockdev --getsize64 "$device")" || return 1
+  printf '%s|%s|%s|%s|%s|%s|%s\n' \
+    "$stable_path" "$stable_device" "$serial" "$id_path" "$sysfs_path" \
+    "$device_number" "$device_bytes"
+}
+
+confirm_usb_write() {
+  local device="$1"
+  local description="$2"
+  local answer=""
+
+  cat <<EOF >&2
+
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+  USB ERASE CONFIRMATION
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+
+  Target: $device
+  Device: $description
+
+  This disk passed the empty-media checks. Raw writing will overwrite any
+  unrecognized bytes on it. The active boot disk is not used as the target.
+
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+
+EOF
+
+  [[ -t 0 ]] || die "USB writes require an interactive terminal and cannot be confirmed through redirected input"
+  read -r -p "Type WIPE $device to continue: " answer
+  [[ "$answer" == "WIPE $device" ]] || die "USB write cancelled before changing the device"
+}
+
+write_usb_media() {
+  local device=""
+  local identity_before=""
+  local identity_after=""
+  local description=""
+  local iso_bytes=""
+  local device_bytes=""
+  local written_sha256=""
+  local usb_properties=""
+  local serial=""
+  local fd_path=""
+  local fd_device_number=""
+  local selected_device_number=""
+
+  need blockdev
+  need dd
+  need head
+  need wipefs
+
+  verify_usb_device "$USB_DEVICE" 1
+  device="$VERIFIED_USB_DEVICE"
+  identity_before="$(usb_identity_tuple "$USB_DEVICE" "$device")" || die "could not record the selected USB identity"
+  usb_properties="$(udevadm info --query=property --name "$device" 2>/dev/null)" || die "could not reread selected USB identity"
+  serial="$(awk -F= '$1 == "ID_SERIAL_SHORT" { print $2; exit }' <<<"$usb_properties")"
+  description="$(lsblk -dn -o SIZE,MODEL,TRAN -- "$device" 2>/dev/null | tr -cd '[:print:]' | cut -c 1-120)" ||
+    die "could not describe selected USB device"
+  description="$description serial=$(tr -cd '[:alnum:]_.:-' <<<"$serial" | cut -c 1-64)"
+  iso_bytes="$(stat -c '%s' -- "$STAGED_ISO")" || die "could not read staged ISO size"
+  device_bytes="$(blockdev --getsize64 "$device")" || die "could not read selected USB size"
+  [[ "$iso_bytes" =~ ^[0-9]+$ && "$device_bytes" =~ ^[0-9]+$ ]] || die "could not determine ISO or USB size"
+  ((device_bytes >= iso_bytes)) || die "USB device is smaller than the verified ISO"
+
+  confirm_usb_write "$device" "$description"
+
+  verify_usb_device "$USB_DEVICE" 1
+  device="$VERIFIED_USB_DEVICE"
+  identity_after="$(usb_identity_tuple "$USB_DEVICE" "$device")" || die "could not revalidate selected USB identity"
+  [[ "$identity_after" == "$identity_before" ]] || die "USB device identity changed before the write"
+
+  exec {USB_LOCK_FD}<>"$device"
+  flock -n "$USB_LOCK_FD" || die "USB device is busy: $device"
+  fd_path="/proc/self/fd/$USB_LOCK_FD"
+  fd_device_number="$(stat -Lc '%t:%T' -- "$fd_path")" || die "could not identify locked USB descriptor"
+  selected_device_number="$(stat -c '%t:%T' -- "$device")" || die "could not re-identify selected USB device"
+  [[ "$fd_device_number" == "$selected_device_number" ]] ||
+    die "USB device identity changed while acquiring the write lock"
+  [[ "$(blockdev --getsize64 "$fd_path")" == "$device_bytes" ]] ||
+    die "USB capacity changed while acquiring the write lock"
+  identity_after="$(usb_identity_tuple "$USB_DEVICE" "$device")" || die "could not validate locked USB identity"
+  [[ "$identity_after" == "$identity_before" ]] || die "USB identity changed while acquiring the write lock"
+  USB_WRITE_STARTED=1
+  log "writing verified ISO to $device"
+  dd if="$STAGED_ISO" of="$fd_path" bs=4M iflag=fullblock conv=fsync status=progress
+  blockdev --flushbufs "$fd_path" || die "could not flush the written USB device"
+
+  log "verifying USB contents (this reads the ISO-sized region back)"
+  written_sha256="$(head -c "$iso_bytes" -- "$fd_path" | sha256sum | awk '{ print $1 }')"
+  [[ "$written_sha256" == "$ISO_SHA256" ]] || die "USB read-back verification failed; do not boot this device"
+  identity_after="$(usb_identity_tuple "$USB_DEVICE" "$device")" || die "USB identity disappeared during read-back verification"
+  [[ "$identity_after" == "$identity_before" ]] || die "USB identity changed during read-back verification"
+  USB_WRITE_COMPLETE=1
+
+  log "verified  USB bytes match SHA-256 $ISO_SHA256"
+  log "ready     reboot and choose $description from the firmware one-time boot menu"
+  warn "the USB is boot media, not extra RAM; the installer will run directly from it"
+}
+
+join_absolute_paths() {
+  local left="$1"
+  local right="$2"
+
+  if [[ "$left" == "/" ]]; then
+    printf '/%s\n' "${right#/}"
+  else
+    printf '%s/%s\n' "${left%/}" "${right#/}"
+  fi
+}
+
+inspect_iso_storage() {
+  local source=""
+  local filesystem=""
+  local mount_target=""
+  local filesystem_root=""
+  local relative_path=""
+  local abstraction=""
+  local partmap=""
+  local btrfs_devices=""
+  local source_device=""
+  local uuid_devices_output=""
+  local uuid_device=""
+  local uuid_devices=()
+
+  source="$(findmnt -n -o SOURCE --target "$STAGED_ISO")" || die "could not find ISO source device"
+  filesystem="$(findmnt -n -o FSTYPE --target "$STAGED_ISO")" || die "could not find ISO filesystem"
+  mount_target="$(findmnt -n -o TARGET --target "$STAGED_ISO")" || die "could not find ISO mountpoint"
+  filesystem_root="$(findmnt -n -o FSROOT --target "$STAGED_ISO")" || die "could not find ISO filesystem root"
+  [[ "$STAGED_ISO" == "$mount_target" || "$STAGED_ISO" == "$mount_target/"* || "$mount_target" == "/" ]] ||
+    die "ISO path is outside its reported mountpoint"
+  relative_path="${STAGED_ISO#"$mount_target"}"
+  relative_path="/${relative_path#/}"
+
+  case "$filesystem" in
+    ext2 | ext3 | ext4 | xfs | btrfs) ;;
+    *)
+      die "ISO staging filesystem is unsupported: $filesystem (use plain ext4, XFS, or single-device Btrfs)"
+      ;;
+  esac
+  plain_storage_source "$STAGED_ISO" "staged ISO"
+  need blkid
+
+  abstraction="$($GRUB_PROBE --target=abstraction "$STAGED_ISO" 2>/dev/null)" ||
+    die "GRUB could not probe the staged ISO storage abstraction"
+  [[ -z "$abstraction" ]] || die "ISO storage uses unsupported GRUB abstraction: $abstraction"
+  GRUB_FS_MODULE="$($GRUB_PROBE --target=fs "$STAGED_ISO")" || die "GRUB could not identify the staged ISO filesystem"
+  GRUB_FS_UUID="$($GRUB_PROBE --target=fs_uuid "$STAGED_ISO")" || die "GRUB could not identify the staged ISO filesystem UUID"
+  partmap="$($GRUB_PROBE --target=partmap "$STAGED_ISO")" || die "GRUB could not identify the staged ISO partition map"
+  partmap="${partmap%%$'\n'*}"
+
+  [[ "$GRUB_FS_MODULE" =~ ^[a-z0-9_]+$ ]] || die "unsafe GRUB filesystem module: $GRUB_FS_MODULE"
+  [[ "$GRUB_FS_UUID" =~ ^[A-Fa-f0-9-]{4,64}$ ]] || die "unsafe filesystem UUID: $GRUB_FS_UUID"
+  [[ "$partmap" =~ ^[a-z0-9_]+$ ]] || die "unsafe GRUB partition map: $partmap"
+  GRUB_PARTMAP_MODULE="part_$partmap"
+  [[ "$filesystem_root" =~ ^/[A-Za-z0-9._+/@-]*$ ]] || die "unsupported filesystem-root path: $filesystem_root"
+
+  uuid_devices_output="$(blkid -t "UUID=$GRUB_FS_UUID" -o device | sort -u)" ||
+    die "could not enumerate every device with filesystem UUID $GRUB_FS_UUID"
+  [[ -n "$uuid_devices_output" ]] || die "filesystem UUID $GRUB_FS_UUID was not found by blkid"
+  mapfile -t uuid_devices <<<"$uuid_devices_output"
+  ((${#uuid_devices[@]} == 1)) || die "filesystem UUID $GRUB_FS_UUID is not unique across attached block devices"
+  source_device="${source%%\[*}"
+  source_device="$(readlink -f -- "$source_device")" || die "could not resolve the staged ISO source device"
+  uuid_device="$(readlink -f -- "${uuid_devices[0]}")" || die "could not resolve the filesystem UUID device"
+  [[ "$uuid_device" == "$source_device" ]] ||
+    die "filesystem UUID lookup does not resolve to the staged ISO device"
+
+  GRUB_ISO_PATH="$(join_absolute_paths "$filesystem_root" "$relative_path")"
+  INITRAMFS_ISO_PATH="$GRUB_ISO_PATH"
+  INITRAMFS_IMG_FLAGS=""
+  if [[ "$filesystem" == "btrfs" ]]; then
+    need btrfs
+    btrfs_devices="$(btrfs filesystem show --raw "$STAGED_ISO" 2>/dev/null |
+      awk '/devid/ { count++ } END { print count + 0 }')" || die "could not inspect staged ISO Btrfs membership"
+    [[ "$btrfs_devices" == 1 ]] || die "multi-device Btrfs ISO storage is unsupported"
+    if [[ "$filesystem_root" != "/" ]]; then
+      INITRAMFS_ISO_PATH="$relative_path"
+      INITRAMFS_IMG_FLAGS="img_flags=subvol=${filesystem_root#/}"
+    fi
+  fi
+
+  safe_iso_path "$GRUB_ISO_PATH" || die "unsafe GRUB ISO path: $GRUB_ISO_PATH"
+  safe_iso_path "$INITRAMFS_ISO_PATH" || die "unsafe initramfs ISO path: $INITRAMFS_ISO_PATH"
+  log "storage   $source ($filesystem, FSROOT=$filesystem_root)"
+  log "GRUB ISO  UUID=$GRUB_FS_UUID:$GRUB_ISO_PATH"
+}
+
+emit_menuentry() {
+  local destination="$1"
+  local initrd_args=()
+  local path=""
+  local kernel_args=()
+
+  kernel_args=("${ISO_KERNEL_ARGS[@]}")
+  kernel_args+=("img_dev=UUID=$GRUB_FS_UUID" "img_loop=$INITRAMFS_ISO_PATH")
+  [[ -z "$INITRAMFS_IMG_FLAGS" ]] || kernel_args+=("$INITRAMFS_IMG_FLAGS")
+  kernel_args+=("earlymodules=loop" "copytoram=y")
+  for path in "${INITRD_PATHS[@]}"; do
+    initrd_args+=("(loop)$path")
+  done
+
+  {
+    printf "menuentry '%s' --id '%s' {\n" "$MENU_TITLE" "$ENTRY_ID"
+    printf '  insmod %s\n' "$GRUB_PARTMAP_MODULE"
+    printf '  insmod %s\n' "$GRUB_FS_MODULE"
+    printf "  search --no-floppy --fs-uuid --set=omarchy_iso '%s'\n" "$GRUB_FS_UUID"
+    printf "  set isofile='%s'\n" "$GRUB_ISO_PATH"
+    # shellcheck disable=SC2016 # These are GRUB variables, not shell variables.
+    printf '  loopback loop ($omarchy_iso)$isofile\n'
+    printf '  linux (loop)%s' "$KERNEL_PATH"
+    printf ' %s' "${kernel_args[@]}"
+    printf '\n'
+    printf '  initrd'
+    printf ' %s' "${initrd_args[@]}"
+    printf '\n}\n'
+  } >"$destination"
+}
+
+is_legacy_owned_script() {
+  local file="$1"
+  local menu_count=""
+
+  [[ -f "$file" && ! -L "$file" ]] || return 1
+  menu_count="$(grep -c '^[[:space:]]*menuentry ' "$file" || true)"
+  [[ "$menu_count" == 1 ]] || return 1
+  grep -Fq "$LEGACY_MARKER" "$file" &&
+    grep -Fq 'copytoram=y' "$file" &&
+    grep -Fq 'img_dev=/dev/disk/by-uuid/' "$file" &&
+    grep -Fq 'loopback loop' "$file"
+}
+
+is_owned_script() {
+  local file="$1"
+
+  [[ -f "$file" && ! -L "$file" ]] || return 1
+  root_controls_path "$file" || return 1
+  grep -Fqx "$MANAGED_MARKER" "$file" || is_legacy_owned_script "$file"
+}
+
+managed_entry_count() {
+  local config="$1"
+  local count=""
+
+  count="$(awk -v reserved="$ENTRY_ID" '
+    function inspect(statement) {
+      if (statement ~ /^[[:space:]]*menuentry([[:space:]]|$)/ && index(statement, reserved) != 0)
+        count++
+    }
+    {
+      line = $0
+      if (continued)
+        line = logical line
+      if (line ~ /\\[[:space:]]*$/) {
+        sub(/\\[[:space:]]*$/, "", line)
+        logical = line
+        continued = 1
+        next
+      }
+      inspect(line)
+      logical = ""
+      continued = 0
+    }
+    END {
+      if (continued)
+        inspect(logical)
+      print count + 0
+    }
+  ' "$config")" || return 2
+  printf '%s\n' "$count"
 }
 
 refresh_grub() {
-  if [[ "$GRUB_MKCONFIG" == update-grub ]]; then
-    update-grub
-  else
-    mkdir -p "$(dirname "$GRUB_CFG")"
-    "$GRUB_MKCONFIG" -o "$GRUB_CFG"
+  local expected_state="$1"
+  local refresh_log=""
+  local config_temp=""
+  local config_dir=""
+  local config_backup=""
+  local entry_count=""
+
+  refresh_log="$(mktemp "$STATE_DIR/grub-refresh.XXXXXX")" || {
+    warn "could not create a GRUB refresh log"
+    return 1
+  }
+  TEMP_PATHS+=("$refresh_log")
+  config_dir="$(dirname -- "$GRUB_CONFIG")" || {
+    warn "could not resolve the GRUB config directory"
+    return 1
+  }
+  config_temp="$(mktemp "$config_dir/.grub.cfg.XXXXXX")" || {
+    warn "could not create a same-filesystem temporary GRUB config"
+    return 1
+  }
+  TEMP_PATHS+=("$config_temp")
+  config_backup="$(mktemp "$config_dir/.grub.cfg.backup.XXXXXX")" || {
+    warn "could not create a same-filesystem GRUB config backup"
+    return 1
+  }
+  TEMP_PATHS+=("$config_backup")
+
+  if ! "$GRUB_MKCONFIG" -o "$config_temp" >"$refresh_log" 2>&1; then
+    sed -n '1,160p' "$refresh_log" >&2
+    return 1
   fi
-}
-
-grubenv_path() {
-  local f
-  for f in /boot/grub/grubenv /boot/grub2/grubenv \
-           /boot/efi/EFI/fedora/grubenv /boot/efi/EFI/redhat/grubenv; do
-    [[ -e "$f" ]] && { printf '%s\n' "$f"; return 0; }
-  done
-  if [[ "$OS_FAMILY" == fedora ]]; then
-    printf '%s\n' /boot/grub2/grubenv
-  else
-    printf '%s\n' /boot/grub/grubenv
+  if ! "$GRUB_SCRIPT_CHECK" "$config_temp" >/dev/null 2>&1; then
+    warn "new GRUB config failed syntax validation"
+    return 1
   fi
-}
 
-grub_editenv() {
-  if have grub2-editenv; then
-    grub2-editenv "$@"
-  elif have grub-editenv; then
-    grub-editenv "$@"
-  else
-    die "missing grub-editenv / grub2-editenv"
+  case "$expected_state" in
+    present)
+      entry_count="$(managed_entry_count "$config_temp")" || {
+        warn "could not inspect the generated GRUB config"
+        return 1
+      }
+      if [[ "$entry_count" != 1 ]] ||
+        ! grep -Fq "menuentry '$MENU_TITLE' --id '$ENTRY_ID'" "$config_temp"; then
+        warn "new GRUB config does not contain exactly one exact managed entry"
+        return 1
+      fi
+      ;;
+    absent)
+      entry_count="$(managed_entry_count "$config_temp")" || {
+        warn "could not inspect the generated GRUB config"
+        return 1
+      }
+      if [[ "$entry_count" != 0 ]]; then
+        warn "new GRUB config still contains the managed entry"
+        return 1
+      fi
+      ;;
+    *)
+      die "internal error: invalid GRUB refresh expectation: $expected_state"
+      ;;
+  esac
+
+  chown --reference="$GRUB_CONFIG" -- "$config_temp" || {
+    warn "could not preserve GRUB config ownership"
+    return 1
+  }
+  chmod --reference="$GRUB_CONFIG" -- "$config_temp" || {
+    warn "could not preserve GRUB config permissions"
+    return 1
+  }
+  if have selinuxenabled && selinuxenabled; then
+    have chcon || {
+      warn "SELinux is enabled but chcon is unavailable"
+      return 1
+    }
+    chcon --reference="$GRUB_CONFIG" -- "$config_temp" || {
+      warn "could not preserve the GRUB config SELinux context"
+      return 1
+    }
   fi
-}
-
-# One-shot only: never change the saved/default entry.
-clear_oneshot() {
-  local env
-  env="$(grubenv_path)"
-  [[ -e "$env" ]] || return 0
-  grub_editenv "$env" unset next_entry 2>/dev/null || true
-}
-
-rollback_omarchy() {
-  log "rollback: cancel one-shot boot and remove the Omarchy GRUB entry"
-  clear_oneshot
-  if [[ -e "$GRUB_SCRIPT" ]]; then
-    rm -f "$GRUB_SCRIPT"
-    log "removed $GRUB_SCRIPT"
-    refresh_grub >/dev/null
-  else
-    log "no $GRUB_SCRIPT — nothing to remove"
+  cp --preserve=all -- "$GRUB_CONFIG" "$config_backup" || {
+    warn "could not back up the current GRUB config before publishing"
+    return 1
+  }
+  sync -f "$config_backup" || {
+    warn "could not durably write the GRUB config backup"
+    return 1
+  }
+  sync -f "$config_temp" || {
+    warn "could not durably write the new GRUB config"
+    return 1
+  }
+  if ! mv -fT -- "$config_temp" "$GRUB_CONFIG"; then
+    warn "could not atomically publish the new GRUB config"
+    return 1
   fi
-  log "default OS is unchanged. Next boot is your previous system."
-  log "ISO files (if any) were left in place."
-}
-
-detect_distro
-detect_grub
-log "system  $OS_NAME ($OS_FAMILY)"
-log "grub    $GRUB_MKCONFIG -> $GRUB_CFG"
-
-if [[ "$DO_ROLLBACK" -eq 1 ]]; then
-  rollback_omarchy
-  exit 0
-fi
-
-print_destruction_warning
-command -v wget >/dev/null 2>&1 || command -v curl >/dev/null 2>&1 \
-  || die "need wget or curl to download the ISO"
-
-if [[ -d /ostree || -f /run/ostree-booted ]]; then
-  log "warning: ostree/Silverblue-style system. Custom GRUB entries may not persist; a USB is safer."
-fi
-
-# --- real user / home (when invoked via sudo) ---
-REAL_USER="${SUDO_USER:-${USER:-root}}"
-REAL_HOME="$(getent passwd "$REAL_USER" | cut -d: -f6)"
-[[ -n "$REAL_HOME" && -d "$REAL_HOME" ]] || REAL_HOME="/root"
-
-# --- RAM ---
-mem_kib="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
-mem_gib="$(awk -v k="$mem_kib" 'BEGIN { printf "%.1f", k/1024/1024 }')"
-if (( mem_kib <= MIN_RAM_KIB )); then
-  die "need more than 6 GiB RAM for copytoram (this machine has ${mem_gib} GiB).
-Use a USB stick instead: flash the ISO with caligula, BalenaEtcher, or dd."
-fi
-if (( mem_kib < 8 * 1024 * 1024 )); then
-  log "warning: ${mem_gib} GiB RAM is tight (live image is ~5.5 GiB). Close other apps."
-fi
-
-# --- firmware ---
-[[ -d /sys/firmware/efi ]] || die "UEFI firmware required (this looks like BIOS/legacy)"
-if command -v mokutil >/dev/null 2>&1; then
-  sb="$(mokutil --sb-state 2>/dev/null || true)"
-  if grep -qi 'enabled' <<<"$sb"; then
-    log "warning: Secure Boot is enabled. Omarchy needs it (and TPM) off in firmware."
-  fi
-fi
-
-# --- find or download ISO ---
-if [[ -z "$ISO_PATH" ]]; then
-  shopt -s nullglob
-  candidates=(
-    "$REAL_HOME/Downloads"/omarchy-*.iso
-    "$REAL_HOME/Downloads"/omarchy.iso
-    /var/tmp/omarchy.iso
-  )
-  shopt -u nullglob
-  if [[ ${#candidates[@]} -gt 0 && -f "${candidates[-1]}" ]]; then
-    ISO_PATH="${candidates[-1]}"
-    log "using existing ISO: $ISO_PATH"
-  else
-    ISO_PATH="$REAL_HOME/Downloads/omarchy.iso"
-    mkdir -p "$(dirname "$ISO_PATH")"
-    log "downloading $ISO_URL -> $ISO_PATH"
-    if command -v wget >/dev/null 2>&1; then
-      wget -c -O "$ISO_PATH" "$ISO_URL"
-    else
-      curl -fL --retry 3 -C - -o "$ISO_PATH" "$ISO_URL"
+  if ! sync -f "$GRUB_CONFIG" || ! sync -f "$config_dir"; then
+    warn "the new GRUB config was published but could not be durably synced; restoring the previous config"
+    if ! mv -fT -- "$config_backup" "$GRUB_CONFIG"; then
+      warn "URGENT: could not restore the previous GRUB config at $GRUB_CONFIG"
+      return 1
     fi
-    chown "$REAL_USER":"$REAL_USER" "$ISO_PATH" 2>/dev/null || true
+    if ! sync -f "$GRUB_CONFIG" || ! sync -f "$config_dir"; then
+      warn "URGENT: the restored GRUB config could not be durably synced"
+    fi
+    return 1
   fi
-fi
-
-[[ -f "$ISO_PATH" ]] || die "ISO not found: $ISO_PATH"
-ISO_PATH="$(readlink -f "$ISO_PATH")"
-
-# --- filesystem GRUB will read the ISO from ---
-SRC_MP="$(df --output=target "$ISO_PATH" | tail -n1)"
-SRC_DEV="$(df --output=source "$ISO_PATH" | tail -n1)"
-SRC_FSTYPE="$(df --output=fstype "$ISO_PATH" | tail -n1)"
-SRC_UUID="$(blkid -s UUID -o value "$SRC_DEV" || true)"
-[[ -n "$SRC_UUID" ]] || die "could not get UUID for $SRC_DEV"
-
-# path of the ISO relative to that filesystem (what GRUB must use)
-if [[ "$SRC_MP" == "/" ]]; then
-  GRUB_ISO="$ISO_PATH"
-else
-  GRUB_ISO="${ISO_PATH#"$SRC_MP"}"
-fi
-[[ "$GRUB_ISO" == /* ]] || GRUB_ISO="/$GRUB_ISO"
-
-case "$SRC_FSTYPE" in
-  ext2|ext3|ext4) GRUB_FS_MOD="ext2" ;;
-  xfs)            GRUB_FS_MOD="xfs" ;;
-  btrfs)          GRUB_FS_MOD="btrfs" ;;
-  vfat|fat|msdos) GRUB_FS_MOD="fat" ;;
-  ntfs)           GRUB_FS_MOD="ntfs" ;;
-  *)              GRUB_FS_MOD="$SRC_FSTYPE" ;;
-esac
-
-GRUB_LVM=""
-if [[ "$SRC_DEV" == /dev/mapper/* || "$SRC_DEV" == /dev/dm-* ]]; then
-  GRUB_LVM="    insmod lvm"
-fi
-
-# --- parse kernel / initrd / cmdline from the ISO ---
-mnt="$(mktemp -d /tmp/omarchy-iso.XXXXXX)"
-cleanup() { umount "$mnt" 2>/dev/null || true; rmdir "$mnt" 2>/dev/null || true; }
-trap cleanup EXIT
-mount -o loop,ro "$ISO_PATH" "$mnt"
-
-grub_cfg=""
-for candidate in "$mnt/boot/grub/grub.cfg" "$mnt/boot/grub/grub.conf"; do
-  [[ -f "$candidate" ]] && grub_cfg="$candidate" && break
-done
-[[ -n "$grub_cfg" ]] || die "no grub.cfg inside ISO (not a bootable Omarchy image?)"
-
-# first linux / initrd pair from the ISO menu
-kernel_rel="$(awk '/^[[:space:]]*linux[[:space:]]/ { print $2; exit }' "$grub_cfg")"
-initrd_rel="$(awk '/^[[:space:]]*initrd[[:space:]]/ { print $2; exit }' "$grub_cfg")"
-kargs="$(awk '/^[[:space:]]*linux[[:space:]]/ {
-  $1=""; $2=""; sub(/^[[:space:]]+/, ""); print; exit
-}' "$grub_cfg")"
-
-[[ -n "$kernel_rel" && -n "$initrd_rel" ]] || die "could not parse kernel/initrd from ISO grub.cfg"
-[[ -f "$mnt/$kernel_rel" ]] || die "ISO missing kernel: $kernel_rel"
-[[ -f "$mnt/$initrd_rel" ]] || die "ISO missing initrd: $initrd_rel"
-umount "$mnt"
-trap - EXIT
-rmdir "$mnt"
-
-# --- write GRUB snippet ---
-log "ISO     $ISO_PATH"
-log "GRUB    $GRUB_ISO on UUID=$SRC_UUID ($SRC_FSTYPE $SRC_DEV)"
-log "kernel  $kernel_rel"
-log "initrd  $initrd_rel"
-log "RAM     ${mem_gib} GiB (copytoram=y)"
-
-cat > "$GRUB_SCRIPT" <<EOF
-#!/bin/sh
-exec tail -n +3 \$0
-menuentry "$MENU_TITLE" {
-    insmod part_gpt
-    insmod part_msdos
-    insmod $GRUB_FS_MOD
-$GRUB_LVM
-    insmod loopback
-    insmod iso9660
-    set isofile="$GRUB_ISO"
-    loopback loop \$isofile
-    linux (loop)$kernel_rel img_dev=/dev/disk/by-uuid/$SRC_UUID img_loop=\$isofile earlymodules=loop copytoram=y $kargs
-    initrd (loop)$initrd_rel
+  return 0
 }
-EOF
-chmod +x "$GRUB_SCRIPT"
 
-log "updating GRUB"
-refresh_grub >/dev/null
-if ! grep -q "menuentry \"$MENU_TITLE\"" "$GRUB_CFG" 2>/dev/null; then
-  # Fedora BLS sometimes writes the real menu to a different file; search both.
-  if ! grep -Rqs "menuentry \"$MENU_TITLE\"" /boot/grub /boot/grub2 /boot/efi/EFI 2>/dev/null; then
-    die "GRUB config was generated but '$MENU_TITLE' is missing"
+verify_installed_entry() {
+  local entry_count=""
+
+  entry_count="$(managed_entry_count "$GRUB_CONFIG")" || die "could not inspect the installed GRUB config"
+  [[ "$entry_count" == 1 ]] || die "generated GRUB config does not contain one unique managed entry"
+  grep -Fq "menuentry '$MENU_TITLE' --id '$ENTRY_ID'" "$GRUB_CONFIG" || die "generated GRUB config does not contain the exact managed entry"
+  "$GRUB_SCRIPT_CHECK" "$GRUB_CONFIG" >/dev/null || die "generated GRUB config fails grub-script-check"
+}
+
+write_manifest() {
+  local manifest_temp=""
+  local manifest="$STATE_DIR/manifest"
+
+  manifest_temp="$(mktemp "$STATE_DIR/manifest.XXXXXX")" || die "could not create installer manifest"
+  TEMP_PATHS+=("$manifest_temp")
+  {
+    printf 'program_version=%s\n' "$PROGRAM_VERSION"
+    printf 'entry_id=%s\n' "$ENTRY_ID"
+    printf 'iso_path=%s\n' "$STAGED_ISO"
+    printf 'iso_sha256=%s\n' "$ISO_SHA256"
+    printf 'grub_config=%s\n' "$GRUB_CONFIG"
+    printf 'grub_environment=%s\n' "$GRUB_ENV"
+  } >"$manifest_temp" || die "could not write installer manifest"
+  chmod 0600 "$manifest_temp" || die "could not secure installer manifest"
+  mv -fT -- "$manifest_temp" "$manifest" || die "could not publish installer manifest"
+  sync -f "$manifest" || die "could not durably write installer manifest"
+  sync -f "$STATE_DIR" || die "could not durably publish installer manifest"
+}
+
+load_rollback_manifest() {
+  local manifest="$STATE_DIR/manifest"
+  local key=""
+  local value=""
+  local manifest_entry=""
+  local manifest_config=""
+  local manifest_environment=""
+  local seen_entry=0
+  local seen_config=0
+  local seen_environment=0
+  local canonical_environment=""
+
+  [[ -e "$manifest" || -L "$manifest" ]] || return 1
+  [[ -f "$manifest" && ! -L "$manifest" ]] || die "rollback manifest must be a regular non-symlink file"
+  [[ "$(stat -c '%u:%a' -- "$manifest")" == "0:600" ]] || die "rollback manifest must be root-owned mode 0600"
+
+  while IFS='=' read -r key value; do
+    [[ -n "$key" && -n "$value" ]] || die "rollback manifest contains an empty key or value"
+    case "$key" in
+      program_version | iso_path | iso_sha256) ;;
+      entry_id)
+        ((seen_entry == 0)) || die "rollback manifest repeats entry_id"
+        manifest_entry="$value"
+        seen_entry=1
+        ;;
+      grub_config)
+        ((seen_config == 0)) || die "rollback manifest repeats grub_config"
+        manifest_config="$value"
+        seen_config=1
+        ;;
+      grub_environment)
+        ((seen_environment == 0)) || die "rollback manifest repeats grub_environment"
+        manifest_environment="$value"
+        seen_environment=1
+        ;;
+      *) die "rollback manifest contains unknown key: $key" ;;
+    esac
+  done <"$manifest"
+
+  [[ "$manifest_entry" == "$ENTRY_ID" ]] || die "rollback manifest has the wrong managed entry ID"
+  ((seen_config == 1 && seen_environment == 1)) || die "rollback manifest lacks GRUB paths"
+  canonical_environment="$(readlink -f -- "$manifest_environment")" || die "rollback GRUB environment target is unavailable"
+  [[ "$manifest_environment" == "$canonical_environment" && ! -L "$manifest_environment" ]] ||
+    die "rollback GRUB environment path changed into a symlink or alias after staging"
+  case "$canonical_environment" in
+    /boot/grub/grubenv | /boot/grub2/grubenv) ;;
+    *) die "rollback manifest names an unsupported GRUB environment path: $canonical_environment" ;;
+  esac
+  require_root_controlled_file "$canonical_environment" "rollback GRUB environment"
+
+  # The environment is deliberately validated independently of grub.cfg. This
+  # lets rollback clear an armed one-shot even if the config or generator tool
+  # bundle was damaged after staging. The config is trusted only afterward.
+  GRUB_CONFIG="$manifest_config"
+  GRUB_ENV="$canonical_environment"
+  return 0
+}
+
+validate_rollback_manifest_config() {
+  local canonical_config=""
+
+  canonical_config="$(readlink -f -- "$GRUB_CONFIG")" ||
+    die "the Omarchy one-shot was cleared, but the recorded GRUB config target is unavailable"
+  [[ "$GRUB_CONFIG" == "$canonical_config" && ! -L "$GRUB_CONFIG" ]] ||
+    die "the Omarchy one-shot was cleared, but the recorded GRUB config changed into a symlink or alias"
+  case "$canonical_config:$GRUB_ENV" in
+    /boot/grub/grub.cfg:/boot/grub/grubenv | /boot/grub2/grub.cfg:/boot/grub2/grubenv) ;;
+    *) die "the Omarchy one-shot was cleared, but the recorded GRUB config and environment do not match" ;;
+  esac
+  require_root_controlled_file "$canonical_config" "recorded GRUB config after one-shot cancellation"
+  require_root_controlled_directory "$(dirname -- "$canonical_config")" "recorded GRUB config directory"
+  GRUB_CONFIG="$canonical_config"
+}
+
+retire_manifest() {
+  local manifest="$STATE_DIR/manifest"
+
+  [[ -e "$manifest" || -L "$manifest" ]] || return 0
+  [[ -f "$manifest" && ! -L "$manifest" && "$(stat -c '%u:%a' -- "$manifest")" == "0:600" ]] ||
+    die "managed boot state is removed, but the unsafe rollback manifest was left untouched: $manifest"
+  rm -f -- "$manifest" || die "managed boot state is removed, but the rollback manifest could not be retired"
+  sync -f "$STATE_DIR" || die "managed boot state is removed, but manifest retirement could not be durably synced"
+}
+
+preflight_rollback() {
+  local manifest_loaded=0
+
+  need sync
+  if load_rollback_manifest; then
+    manifest_loaded=1
+    case "$GRUB_ENV" in
+      /boot/grub/grubenv)
+        have grub-editenv || die "rollback needs grub-editenv to clear the recorded one-shot before any other recovery checks"
+        GRUB_EDITENV="grub-editenv"
+        ;;
+      /boot/grub2/grubenv)
+        have grub2-editenv || die "rollback needs grub2-editenv to clear the recorded one-shot before any other recovery checks"
+        GRUB_EDITENV="grub2-editenv"
+        ;;
+      *) die "internal error: unsupported manifest GRUB environment path" ;;
+    esac
+  else
+    detect_grub_tools
+    if [[ -d /sys/firmware/efi ]]; then
+      BOOT_MODE="UEFI"
+    else
+      BOOT_MODE="BIOS"
+    fi
+    resolve_grub_config
   fi
-fi
+  "$GRUB_EDITENV" "$GRUB_ENV" list >/dev/null || die "rollback cannot read the recorded GRUB environment block"
+  refuse_unrelated_oneshot
+  clear_our_oneshot strict
+  if ((manifest_loaded == 1)); then
+    validate_rollback_manifest_config
+  fi
+  [[ -d /etc/grub.d && ! -L /etc/grub.d ]] ||
+    die "/etc/grub.d is unsafe; the Omarchy one-shot was cleared, but automatic generator removal is blocked"
+  if ((manifest_loaded == 1)); then
+    case "$GRUB_CONFIG" in
+      /boot/grub/grub.cfg) require_grub_tool_bundle grub ;;
+      /boot/grub2/grub.cfg) require_grub_tool_bundle grub2 ;;
+      *) die "internal error: unsupported validated manifest GRUB config path" ;;
+    esac
+  fi
+  "$GRUB_SCRIPT_CHECK" "$GRUB_CONFIG" >/dev/null ||
+    die "the recorded GRUB config is invalid; the Omarchy one-shot was cleared, but automatic menu regeneration is unsafe"
+  log "rollback target $GRUB_CONFIG (Secure Boot and active-loader staging checks intentionally skipped)"
+}
 
-print_destruction_warning
-log "one-shot boot: default OS is unchanged. A failed/aborted installer reboot returns here."
-log "disks on this machine (a full-disk install can wipe any of these):"
-lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,LABEL 2>/dev/null || lsblk
-echo
+restore_entry_after_failure() {
+  local previous="$1"
+  local restore_temp=""
 
-if [[ "$REBOOT" -eq 0 ]]; then
-  warn "installer is staged, but nothing has been erased yet."
-  log "skipping reboot (--no-reboot). When ready:"
-  echo "  sudo $GRUB_REBOOT \"$MENU_TITLE\" && sudo reboot"
-  echo "To cancel and drop the GRUB entry:"
-  echo "  sudo $0 --rollback"
-  exit 0
-fi
+  if [[ -n "$previous" && -f "$previous" ]]; then
+    restore_temp="$(mktemp /etc/grub.d/.40_omarchy.restore.XXXXXX)" || return 1
+    TEMP_PATHS+=("$restore_temp")
+    install -o root -g root -m 0755 -- "$previous" "$restore_temp" || return 1
+    mv -fT -- "$restore_temp" "$GRUB_SCRIPT" || return 1
+  else
+    rm -f -- "$GRUB_SCRIPT" || return 1
+  fi
+  sync -f /etc/grub.d
+}
 
-if [[ "$ASSUME_YES" -eq 1 ]]; then
-  warn "--yes given: one-shot reboot into the installer without a prompt."
-  warn "confirming the installer disk will still erase that drive."
-else
+defer_boot_transaction_signals() {
+  PENDING_TRANSACTION_SIGNAL=0
+  trap '((PENDING_TRANSACTION_SIGNAL != 0)) || PENDING_TRANSACTION_SIGNAL=129' HUP
+  trap '((PENDING_TRANSACTION_SIGNAL != 0)) || PENDING_TRANSACTION_SIGNAL=130' INT
+  trap '((PENDING_TRANSACTION_SIGNAL != 0)) || PENDING_TRANSACTION_SIGNAL=143' TERM
+}
+
+restore_signal_handlers() {
+  local pending_signal=0
+
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  pending_signal="$PENDING_TRANSACTION_SIGNAL"
+  PENDING_TRANSACTION_SIGNAL=0
+  if ((pending_signal != 0)); then
+    warn "an interruption was deferred until the GRUB transaction reached a recoverable boundary"
+    exit "$pending_signal"
+  fi
+}
+
+install_grub_entry() {
+  local menu_temp=""
+  local script_temp=""
+  local previous=""
+  local existing_count=""
+
+  require_no_oneshot
+  existing_count="$(managed_entry_count "$GRUB_CONFIG")" || die "could not inspect the active GRUB config"
+
+  if [[ -e "$GRUB_SCRIPT" || -L "$GRUB_SCRIPT" ]]; then
+    is_owned_script "$GRUB_SCRIPT" || die "refusing to replace unrelated or unsafe file: $GRUB_SCRIPT"
+    ((existing_count <= 1)) || die "GRUB config already contains duplicate $ENTRY_ID menu IDs"
+    previous="$(mktemp "$STATE_DIR/previous-grub-script.XXXXXX")" || die "could not back up the managed GRUB generator"
+    TEMP_PATHS+=("$previous")
+    cp --preserve=mode,ownership,timestamps -- "$GRUB_SCRIPT" "$previous" ||
+      die "could not back up the managed GRUB generator"
+  elif ((existing_count != 0)); then
+    die "GRUB config already contains an $ENTRY_ID menu ID not owned by this project"
+  fi
+
+  menu_temp="$(mktemp "$STATE_DIR/menuentry.XXXXXX.cfg")" || die "could not create temporary GRUB menu entry"
+  TEMP_PATHS+=("$menu_temp")
+  emit_menuentry "$menu_temp"
+  "$GRUB_SCRIPT_CHECK" "$menu_temp" >/dev/null || die "generated menu entry fails grub-script-check"
+
+  script_temp="$(mktemp /etc/grub.d/.40_omarchy.XXXXXX)" || die "could not create same-filesystem GRUB generator"
+  TEMP_PATHS+=("$script_temp")
+  {
+    printf '#!/bin/sh\n'
+    printf '%s\n' "$MANAGED_MARKER"
+    # shellcheck disable=SC2016 # $0 must expand when GRUB executes the generator.
+    printf 'exec tail -n +4 "$0"\n'
+    printf '\n'
+    sed -n '1,$p' "$menu_temp"
+  } >"$script_temp" || die "could not render the GRUB generator"
+  chown root:root "$script_temp" || die "could not set GRUB generator ownership"
+  chmod 0755 "$script_temp" || die "could not set GRUB generator permissions"
+
+  # Publish the recovery coordinates durably before changing boot state. If
+  # anything below fails, rollback will never be directed by a stale manifest.
+  write_manifest
+  require_no_oneshot
+  revalidate_boot_targets
+  defer_boot_transaction_signals
+  if ! mv -fT -- "$script_temp" "$GRUB_SCRIPT" || ! sync -f /etc/grub.d; then
+    restore_entry_after_failure "$previous" || warn "URGENT: could not restore the previous GRUB generator"
+    restore_signal_handlers
+    die "could not atomically publish the managed GRUB generator"
+  fi
+  log "updating GRUB transactionally"
+  if ! refresh_grub present; then
+    restore_entry_after_failure "$previous" || warn "URGENT: could not restore the previous GRUB generator"
+    restore_signal_handlers
+    die "GRUB generation or validation failed; the live config was never replaced and the previous generator was restored"
+  fi
+  restore_signal_handlers
+}
+
+grub_next_entry() {
+  "$GRUB_EDITENV" "$GRUB_ENV" list | awk -F= '$1 == "next_entry" { sub(/^[^=]*=/, ""); print; exit }'
+}
+
+refuse_unrelated_oneshot() {
+  local current=""
+
+  current="$(grub_next_entry)" || die "could not read the active GRUB one-shot entry"
+  if [[ -n "$current" && "$current" != "$ENTRY_ID" ]]; then
+    die "another GRUB one-shot is already scheduled ($current); refusing to change menu ordering or boot state"
+  fi
+}
+
+require_no_oneshot() {
+  local current=""
+
+  current="$(grub_next_entry)" || die "could not recheck the active GRUB one-shot entry"
+  [[ -z "$current" ]] ||
+    die "a GRUB one-shot ($current) appeared while the launcher was working; refusing to reorder menu entries"
+}
+
+clear_our_oneshot() {
+  local policy="${1:-preserve}"
+  local current=""
+
+  [[ "$policy" == "preserve" || "$policy" == "strict" ]] || die "internal error: invalid one-shot clear policy"
+
+  current="$(grub_next_entry)" || die "could not read the active GRUB one-shot entry"
+  if [[ -z "$current" ]]; then
+    ONESHOT_ARMED=0
+    return 0
+  fi
+  if [[ "$current" != "$ENTRY_ID" ]]; then
+    [[ "$policy" == "preserve" ]] ||
+      die "another GRUB one-shot appeared ($current); refusing rollback menu changes"
+    warn "leaving unrelated GRUB one-shot entry untouched: $current"
+    return 0
+  fi
+
+  "$GRUB_EDITENV" "$GRUB_ENV" unset next_entry || die "could not clear the Omarchy one-shot entry"
+  sync -f "$GRUB_ENV" || die "could not durably clear the Omarchy one-shot entry"
+  current="$(grub_next_entry)" || die "could not verify that the Omarchy one-shot entry was cleared"
+  [[ -z "$current" ]] || die "could not verify that the Omarchy one-shot entry was cleared"
+  ONESHOT_ARMED=0
+}
+
+arm_oneshot() {
+  local current=""
+
+  revalidate_boot_targets
+  current="$(grub_next_entry)" || die "could not read the active GRUB one-shot entry"
+  if [[ -n "$current" && "$current" != "$ENTRY_ID" ]]; then
+    die "another GRUB one-shot is already scheduled ($current); refusing to overwrite it"
+  fi
+  if [[ "$current" == "$ENTRY_ID" ]]; then
+    clear_our_oneshot
+  fi
+
+  ONESHOT_ARMED=1
+  "$GRUB_EDITENV" "$GRUB_ENV" set "next_entry=$ENTRY_ID" || die "could not write the Omarchy one-shot entry"
+  if ! sync -f "$GRUB_ENV"; then
+    clear_our_oneshot
+    die "could not durably write the Omarchy one-shot entry; reboot cancelled"
+  fi
+  current="$(grub_next_entry)" || die "could not verify the Omarchy one-shot entry"
+  if [[ "$current" != "$ENTRY_ID" ]]; then
+    clear_our_oneshot
+    die "GRUB did not record the exact one-shot entry; reboot cancelled"
+  fi
+  log "armed     next_entry=$ENTRY_ID (one boot only)"
+}
+
+rollback() {
+  local previous=""
+  local entry_count=""
+
+  log "rollback: inspecting managed GRUB state"
+  clear_our_oneshot strict
+  require_no_oneshot
+
+  if [[ ! -e "$GRUB_SCRIPT" && ! -L "$GRUB_SCRIPT" ]]; then
+    entry_count="$(managed_entry_count "$GRUB_CONFIG")" || die "could not inspect the active GRUB config during rollback"
+    if [[ "$entry_count" != 0 ]]; then
+      log "managed generator is absent but the live GRUB config contains a stale entry; regenerating"
+      defer_boot_transaction_signals
+      if ! refresh_grub absent; then
+        restore_signal_handlers
+        die "could not remove the stale managed entry from the live GRUB config"
+      fi
+      restore_signal_handlers
+    else
+      log "no managed GRUB script or live menu entry is installed"
+    fi
+    retire_manifest
+    log "verified  no $ENTRY_ID one-shot or menu entry remains"
+    log "the cached ISO, if present, was left in $IMAGE_DIR"
+    return 0
+  fi
+
+  is_owned_script "$GRUB_SCRIPT" || die "refusing to remove unrelated or unsafe file: $GRUB_SCRIPT"
+  previous="$(mktemp "$STATE_DIR/rollback-script.XXXXXX")" || die "could not back up the managed GRUB generator for rollback"
+  TEMP_PATHS+=("$previous")
+  cp --preserve=mode,ownership,timestamps -- "$GRUB_SCRIPT" "$previous" ||
+    die "could not back up the managed GRUB generator for rollback"
+  require_no_oneshot
+  defer_boot_transaction_signals
+  if ! rm -f -- "$GRUB_SCRIPT" || ! sync -f /etc/grub.d; then
+    restore_entry_after_failure "$previous" || warn "URGENT: could not restore the managed GRUB generator"
+    restore_signal_handlers
+    die "could not remove the managed GRUB generator"
+  fi
+  if ! refresh_grub absent; then
+    restore_entry_after_failure "$previous" || warn "URGENT: could not restore the managed GRUB generator"
+    restore_signal_handlers
+    die "GRUB generation or validation failed; the live config was never replaced and the managed generator was restored"
+  fi
+  restore_signal_handlers
+
+  retire_manifest
+  log "removed   $GRUB_SCRIPT"
+  log "verified  no $ENTRY_ID one-shot or menu entry remains"
+  log "cached ISO files were left in $IMAGE_DIR"
+}
+
+show_disks() {
+  log "disks visible to the installer (a full-disk install can erase any one of them):"
+  lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS,LABEL,MODEL 2>/dev/null || lsblk
+  printf '\n'
+}
+
+confirm_reboot() {
+  local answer=""
+
+  if ((ASSUME_YES == 1)); then
+    warn "--yes supplied: arming the one-shot boot without an interactive prompt"
+    return 0
+  fi
+
   cat <<EOF
-This is a ONE-TIME boot. If the installer fails or you reboot without
-installing, the next boot is your current OS automatically.
+The signed ISO and GRUB entry are staged. No partition has been changed.
 
-Type ERASE to reboot into the installer once.
-Anything else aborts. Nothing is erased until you confirm a disk
-inside the Omarchy installer.
+Type ERASE to arm one Omarchy-installer boot and reboot now.
+Anything else leaves the verified menu entry staged but does not arm it.
 
-To undo this later from the current OS:
-  sudo $0 --rollback
+Rollback from this OS:
+  sudo ./$PROGRAM --rollback
 
 EOF
-  read -r -p "Type ERASE to continue: " ans
-  [[ "$ans" == ERASE ]] || {
-    log "aborted. Nothing was erased. ISO and GRUB entry are in place."
-    echo "  sudo $GRUB_REBOOT \"$MENU_TITLE\" && sudo reboot"
-    echo "  sudo $0 --rollback"
+  read -r -p "Type ERASE to continue: " answer
+  [[ "$answer" == "ERASE" ]] || {
+    log "aborted before arming; no Omarchy one-shot boot is set"
     exit 0
   }
-fi
+}
 
-# next_entry only — does not change the saved default
-"$GRUB_REBOOT" "$MENU_TITLE"
-log "next boot is the installer once; after that, default OS again"
-log "rebooting"
-reboot
+reboot_once() {
+  arm_oneshot
+  log "rebooting into the Omarchy installer once"
+  if systemctl reboot --no-block; then
+    REBOOT_ACCEPTED=1
+  else
+    warn "reboot command failed; clearing the one-shot entry"
+    clear_our_oneshot
+    die "reboot failed and the Omarchy one-shot was cancelled"
+  fi
+}
+
+main() {
+  parse_options "$@"
+  [[ ${EUID:-$(id -u)} -eq 0 ]] || die "run as root: sudo ./$PROGRAM"
+
+  need awk
+  need findmnt
+  need flock
+  need lsblk
+  need mountpoint
+  detect_os
+
+  if ((DO_ROLLBACK == 1)); then
+    verify_real_host_context
+    prepare_state_dir
+    preflight_rollback
+    rollback
+    return 0
+  fi
+
+  early_platform_preflight
+  prepare_state_dir
+  if ((USB_MODE == 0)); then
+    preflight_host
+    refuse_unrelated_oneshot
+  else
+    log "host     $OS_NAME ($(uname -m), $BOOT_MODE; verified USB-media mode)"
+  fi
+
+  if ((USB_MODE == 0)); then
+    clear_our_oneshot
+  fi
+
+  print_destruction_warning
+  stage_and_verify_iso
+  inspect_signed_iso
+  if ((USB_MODE == 1)); then
+    write_usb_media
+    return 0
+  fi
+  check_ram
+  inspect_iso_storage
+  install_grub_entry
+  verify_installed_entry
+  show_disks
+  print_destruction_warning
+
+  if ((REBOOT == 0)); then
+    warn "entry staged only; no Omarchy one-shot boot was armed (--no-reboot)"
+    log "rerun the same command without --no-reboot when you are ready"
+    log "cancel with: sudo ./$PROGRAM --rollback"
+    return 0
+  fi
+
+  confirm_reboot
+  reboot_once
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

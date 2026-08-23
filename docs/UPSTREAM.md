@@ -1,0 +1,118 @@
+# Upstream proposal checklist
+
+This project is not currently affiliated with or accepted by Omarchy. Do not
+open a code pull request or describe it as an official installer option before
+maintainers agree on scope.
+
+## Current contribution route
+
+Checked against the `quattro` branches on 2026-08-22:
+
+- `basecamp/omarchy` disables blank GitHub issues and directs feature requests
+  to its [Suggestions discussion category](https://github.com/basecamp/omarchy/discussions/categories/suggestions).
+- The Omarchy manual calls linked non-default configurations “user-driven
+  guides” under
+  [Omarchy on...](https://github.com/basecamp/omarchy/blob/quattro/manual/49-omarchy-on.md).
+- The official
+  [`omacom-io/omarchy-iso`](https://github.com/omacom-io/omarchy-iso)
+  repository says its ISO is the only supported installation path and that the
+  installer itself lives there.
+- The official ISO repository's current Secure Boot plan states that its live
+  ISO still boots an unsigned GRUB, kernel, and initramfs and must be used with
+  Secure Boot disabled. That plan—not this launcher—owns the future signed
+  shim/UKI design.
+
+The first upstream action is therefore a Suggestions discussion proposing a
+community-maintained launcher for the unchanged official ISO. If maintainers
+want documentation, the smallest follow-up is a link under `manual/49-omarchy-on.md`.
+If they want first-class ISO integration, design and acceptance work belongs
+with `omacom-io/omarchy-iso`; do not place host-side boot orchestration under
+`basecamp/omarchy/install/` without explicit direction.
+
+## Release gates before posting
+
+- [ ] `./test/all` passes from a clean commit.
+- [ ] The complete `./test/qemu/matrix` passes, including positive,
+  expected-rejection, Secure Boot, USB, and actual synthetic one-shot rows.
+- [ ] Sanitized `matrix.tsv`, per-row `result.env`, and relevant serial markers
+  are published with hashes and exact cloud-image sources.
+- [ ] The unchanged current official ISO and detached official signature pass
+  a real one-shot live-environment boot and return to the host exactly once.
+- [ ] A disposable full-install test uses a newly created target disk and the
+  official ISO acceptance path; the installed Omarchy system boots.
+- [ ] A security review finds no signature bypass, GRUB injection, wrong-disk,
+  unrelated-one-shot, persistence, signal-cleanup, or artifact-race issue.
+- [ ] README, support limits, rollback steps, privacy guidance, license, and
+  vulnerability reporting are current.
+- [ ] The standalone repository has a tagged release whose script, pinned key,
+  and evidence hashes match the proposal.
+
+Expected safe rejections count as passing their row but do not create a support
+claim. A synthetic signed fixture proves the launcher's state machine, not the
+official ISO or installer.
+
+## Suggested discussion draft
+
+**Title:** Community-tested launcher to boot the official Omarchy ISO once from
+an existing Linux host
+
+**Problem**
+
+Some prospective users have one machine and no spare USB media, while others
+have too little RAM for a reliable ISO loopback `copytoram` boot. They still
+want to use the unchanged, signed official Omarchy ISO rather than install
+Omarchy over another distribution.
+
+**Proposal**
+
+Would maintainers be open to listing a community-maintained launcher as a
+user-driven guide under “Omarchy on...”? The launcher verifies the official
+detached ISO signature against a pinned release-key fingerprint and either:
+
+1. stages a stable-ID, one-time GRUB entry on a narrowly verified x86-64 UEFI
+   host, without changing the persistent default; or
+2. writes the same verified ISO to an explicitly selected empty removable USB
+   disk and performs a full ISO-sized read-back.
+
+It does not modify the ISO, port Omarchy to another distribution, partition a
+host disk, or bypass the official installer.
+
+**Safety boundaries**
+
+- Secure Boot enabled is rejected before download or persistent state; no
+  firmware/MOK password is collected because it cannot authorize today's
+  unsigned live boot chain.
+- Unknown bootloaders, ambiguous UEFI/GRUB bindings, unsafe `grubenv` storage,
+  LUKS/LVM/RAID staging, unrelated one-shots, and unsupported layouts fail
+  closed.
+- Low-RAM USB mode treats USB as boot media, never swap or temporary RAM, and
+  requires a stable device path, empty-media checks, a device-specific
+  interactive confirmation, descriptor-pinned writing, and read-back.
+- The Omarchy installer's existing disk-erasure warning remains prominent.
+
+**Evidence**
+
+Link the tagged source, concise security design, exact distro/storage matrix,
+sanitized result metadata, official-ISO live-boot result, and disposable full
+installation result. State positive layouts and expected rejections separately.
+
+**Requested maintainer decision**
+
+Is a community-maintained manual link appropriate? If not, would the ISO team
+prefer this experiment to remain entirely external, or evaluate a supported
+host-side media/BootNext workflow in `omacom-io/omarchy-iso`?
+
+## Follow-up pull request, only if invited
+
+Target the current default `quattro` branch and keep the commit atomic. Omarchy's
+repository guidance requires full unwrapped Markdown lines, two-space
+indentation, Bash 5 conditionals, `#!/bin/bash`, and focused tests. A manual-only
+change should be one small paragraph under `manual/49-omarchy-on.md`, label the
+launcher a user-driven guide, link its tagged release rather than a moving
+branch, and repeat that the official ISO remains the supported installer.
+
+If maintainers request code integration, re-scope before opening a PR. Their ISO
+repository already has a headless, real-interaction acceptance runner
+(`./bin/omarchy-iso-test`) and integration scenarios built from disposable
+overlays and fresh firmware variable stores; any official path should extend
+those tests rather than substitute this project's matrix.

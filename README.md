@@ -1,101 +1,179 @@
 # omarchy-jump
 
-Boot the [Omarchy](https://omarchy.org/) installer from a running Linux system **without a USB stick**.
+`omarchy-jump` is a safety-focused launcher for the unchanged, official [Omarchy](https://omarchy.org/) ISO. It can stage a one-time GRUB boot from an existing Linux installation without a USB drive, or create verified USB media that avoids copying the entire live root into RAM.
 
-The script downloads (or reuses) the official ISO, adds a GRUB menu entry, copies the live image into RAM (`copytoram=y`), and reboots **once** into the installer.
+This is not a port of Omarchy to Ubuntu, Fedora, or another distribution. It only gets the official installer started.
 
-## This is destructive
+> [!CAUTION]
+> The Omarchy installer can permanently erase the drive you select. A full-disk install removes the current operating system, every file, and every partition on that drive. Make and test a backup first.
 
-**Omarchy's default full-disk install erases the drive you select.** The current OS, all files, and all partitions on that disk are gone. There is no undo.
+## What is different about this launcher
 
-This script only *boots* the installer. Nothing is wiped until you confirm a disk inside Omarchy. Dual-boot only works if you already have unallocated space. The script does not shrink your existing OS.
-
-Do not run this on a machine you are not willing to wipe. Back up first. Turn off Secure Boot and TPM in firmware.
-
-## One-shot boot (failure returns to this OS)
-
-The installer is scheduled with `grub-reboot` / `grub2-reboot`. That is a **one-time next boot**. The default GRUB entry is never changed.
-
-| What happens | Next boot |
-|---|---|
-| Installer fails, you power off, or you reboot without installing | Previous OS |
-| You run `--rollback` | Previous OS, menu entry removed |
-| You confirm a full-disk install in Omarchy | This OS is gone |
-
-Re-running the script is safe. It overwrites the same GRUB snippet.
+- Verifies the ISO's detached OpenPGP signature against the pinned official Omarchy release-key fingerprint before mounting or booting it.
+- Copies local images into root-owned staging storage so another user cannot change the verified boot artifact before reboot.
+- Uses the ISO's official `boot/grub/loopback.cfg` contract and rejects unsafe or unfamiliar kernel arguments.
+- Locates the ISO filesystem by UUID instead of assuming GRUB's current root contains it.
+- Handles single-device Btrfs subvolume paths separately for GRUB and the ArchISO initramfs.
+- Writes its GRUB generator atomically, validates the resulting config, and restores the prior managed entry if regeneration fails.
+- Uses a stable menu ID, verifies `next_entry` after arming it, and clears only this launcher's one-shot state.
+- Refuses ambiguous bootloaders, unsafe GRUB environment storage, Secure Boot, OSTree/bootc, encrypted/LVM/RAID ISO storage, and other unverified layouts.
+- Can write the already verified ISO to an explicitly selected removable USB disk, with wrong-disk guards and full read-back verification.
 
 ## Requirements
 
-- UEFI
-- More than **6 GiB RAM** (the live image is ~5.5 GiB; 8+ GiB is more comfortable)
-- GRUB
-- `wget` or `curl`
-- Root (`sudo`)
+Common requirements:
 
-### Supported hosts
+- x86-64 UEFI machine running on the real host (not a container, chroot, or
+  private user namespace)
+- root access and Secure Boot proven disabled
+- `awk`, `blkid`, `df`, `efibootmgr`, `fallocate`, `findmnt`, `flock`, `gpg`,
+  `gpgv`, `head`, `lsblk`, `mountpoint`, `sha256sum`, `sync`,
+  `systemd-detect-virt`, and standard GNU/Linux utilities
+- `curl` for downloads; local `--iso` plus `--signature` does not require it
+- `mokutil` is optional; the launcher also reads authenticated UEFI variables
+  directly and fails closed if neither probe can establish the state
 
-| Family | Distros | GRUB tools |
-|---|---|---|
-| Debian | Ubuntu, Debian, Mint, Pop!_OS, … | `update-grub`, `grub-reboot` |
-| Fedora | Fedora, RHEL, Rocky, Alma, CentOS, … | `grub2-mkconfig`, `grub2-reboot` |
+The no-USB GRUB path also requires:
 
-Immutable ostree systems (Silverblue, Kinoite) may not keep a custom GRUB entry. Use a USB there.
+- an active GRUB 2 bootloader, not merely GRUB packages installed beside another bootloader
+- a coherent `grub-*` or `grub2-*` tool bundle
+- staging storage that GRUB and the Omarchy initramfs can both address; the
+  implemented first-release parsers accept plain ext2/3/4, XFS, and
+  single-device Btrfs, but only the layouts in the support matrix are verified
+- a GRUB environment block on a plain writable ext or FAT filesystem
+- enough RAM for the ISO live-root image plus a 2 GiB safety margin; the launcher calculates the exact threshold from the signed ISO
 
-## Usage
+Normal UEFI Pop!_OS installations use systemd-boot and are not supported by the no-USB path. The USB-media mode does not require GRUB.
+
+USB mode additionally uses `blockdev`, `dd`, `udevadm`, and `wipefs`. The
+script prints a package-manager hint when its coherent GRUB tool bundle is
+missing; see [docs/TESTING.md](docs/TESTING.md) for development and QEMU
+dependencies.
+
+## Install and inspect
+
+Clone the repository, inspect the script and pinned key, then run the fast tests:
 
 ```bash
 git clone https://github.com/bhanuprassad/omarchy-jump.git
 cd omarchy-jump
+./test/all
+```
+
+The fast-test dependencies beyond normal runtime tools are ShellCheck and
+shfmt. Building ISO fixtures and running QEMU also require xorriso; see the
+testing guide for the full host list.
+
+## No-USB one-time boot
+
+Stage the current signed official ISO and reboot once into its installer:
+
+```bash
 sudo ./omarchy-jump.sh
 ```
 
-Type `ERASE` at the prompt to reboot into the installer once.
+The script prints both disk-erasure warnings, lists every visible disk, and requires the exact word `ERASE` before it arms GRUB. The default GRUB entry is not changed.
+
+Useful variants:
 
 ```bash
-# Use an ISO you already downloaded
-sudo ./omarchy-jump.sh --iso /path/to/omarchy-4.0.0.iso
-
-# Stage GRUB but do not reboot
+# Verify and stage without setting next_entry or rebooting
 sudo ./omarchy-jump.sh --no-reboot
 
-# Cancel the one-shot boot and remove the menu entry
-sudo ./omarchy-jump.sh --rollback
+# Use an official ISO and detached signature already downloaded
+sudo ./omarchy-jump.sh \
+  --iso /path/to/omarchy-4.0.0.iso \
+  --signature /path/to/omarchy-4.0.0.iso.sig
 
-# Skip the ERASE prompt (warnings still print)
-sudo ./omarchy-jump.sh -y
+# Use another official signed release URL
+sudo ./omarchy-jump.sh --url https://iso.omarchy.org/omarchy-VERSION.iso
+
+# Non-interactive final confirmation; disk warnings still print
+sudo ./omarchy-jump.sh --yes
 ```
 
-Default ISO URL: <https://iso.omarchy.org/omarchy-4.0.0.iso>
+The default release URL is `https://iso.omarchy.org/omarchy-4.0.0.iso`. Its signature is fetched from the same URL with `.sig` appended.
 
-## Why copytoram?
+## Low-RAM USB fallback
 
-Booting the ISO from a file on the same disk you want to install to leaves that partition mounted at `/run/archiso/img_dev`. The installer then fails with:
+A USB drive cannot safely substitute for RAM in ArchISO's `copytoram` flow. If the calculated RAM check fails, use the verified ISO as normal boot media instead:
 
-```text
-umount -R /run/archiso
+```bash
+ls -l /dev/disk/by-id/usb-*
+sudo ./omarchy-jump.sh --usb /dev/disk/by-id/usb-YOUR_DEVICE
 ```
 
-`copytoram=y` copies the live filesystem into RAM first so the disk can be released. That is why the script refuses to run on ≤6 GiB machines — use a USB stick instead.
+The USB option:
 
-## After it reboots
+- accepts only a whole block device reported as both USB and removable
+- requires media with no partitions, recognized filesystems, or other
+  `wipefs` signatures
+- rejects mounted partitions, active swap, read-only media, block-stack
+  holders, active Btrfs members, and any device backing `/`, `/boot`, the
+  active UEFI loader, the staged ISO, or launcher state
+- shows the exact size, model, and serial before writing
+- requires an interactive `WIPE /dev/DEVICE`; production `--yes` cannot bypass this prompt
+- verifies the ISO-sized region from the USB against the signed ISO's SHA-256 after writing
+- does not modify GRUB or automatically change firmware boot order
 
-1. Wait for the RAM copy (a few minutes).
-2. Walk through the Omarchy wizard.
-3. **Full disk** wipes the selected drive.
-4. Stock Omarchy has SSH off until you enable it.
-
-Use a wired or 2.4 GHz keyboard for the disk encryption password. Bluetooth will not work at unlock.
+The empty-media requirement is a wrong-disk safeguard, not a promise that raw
+writing is nondestructive: unrecognized residual bytes in the ISO-sized region
+are overwritten and there is no rollback. An interrupted or failed write can
+leave partially written media that must be reflashed. After verification,
+reboot and choose it from the firmware's one-time boot menu. The USB is normal
+boot media, not swap or temporary RAM; avoiding `copytoram` does not guarantee
+that Omarchy will install successfully on an arbitrarily low-RAM machine.
 
 ## Rollback
 
-From the original OS:
+From the original host OS:
 
 ```bash
 sudo ./omarchy-jump.sh --rollback
 ```
 
-This unsets GRUB's `next_entry`, deletes `/etc/grub.d/40_omarchy`, and regenerates GRUB. The ISO is left in place.
+Rollback reads and verifies the exact active GRUB environment, clears `next_entry` only when it equals `omarchy-jump`, removes only a generator bearing this project's marker (or the strictly recognized legacy entry), regenerates GRUB, and confirms the menu ID is gone. Cached ISO files remain under `/var/lib/omarchy-jump/images`.
+
+If another program has scheduled a different GRUB one-shot entry, staging and rollback both refuse to regenerate the menu. This preserves index-based one-shots whose meaning could otherwise change.
+
+## Secure Boot
+
+There is deliberately no “Secure Boot password” option. The current official Omarchy ISO uses unsigned EFI, kernel, and initramfs components. A firmware administrator password cannot be passed portably from Linux, while a MOK enrollment code only authorizes enrollment of a signing certificate; it does not make unsigned components trusted.
+
+When Secure Boot is enabled, the launcher exits before downloading an ISO,
+creating state, changing GRUB, or writing USB media. The operator may disable
+Secure Boot in firmware after accounting for BitLocker/LUKS recovery
+requirements, but this project will not automate that policy change. Do not
+use `mokutil --disable-validation`, borrow another distribution's shim, or
+store firmware/MOK secrets in this script.
+
+Omarchy has an upstream plan for a Microsoft-signed shim, signed bootloader, and signed live UKI. This project can add a matching UEFI `BootNext` backend after that chain is released and verified; the current GRUB loopback path would bypass it.
+
+## Supported configurations
+
+Support claims are based on exact QEMU guests and storage layouts, not distro-family labels. See [docs/SUPPORT.md](docs/SUPPORT.md) for the current matrix and rejected configurations. See [docs/TESTING.md](docs/TESTING.md) for reproduction commands and evidence requirements.
+
+## How it works
+
+The signed ISO is staged under `/var/lib/omarchy-jump/images`. The launcher reads the official loopback entry, adds `copytoram=y`, and emits a managed GRUB entry that:
+
+1. loads the probed partition-map and filesystem modules;
+2. searches for the staging filesystem by UUID;
+3. opens the verified ISO with GRUB loopback;
+4. boots the ISO kernel/initramfs with storage-aware `img_loop` and optional Btrfs `img_flags`; and
+5. copies the live root image to RAM so the source disk can be released before installation.
+
+See [docs/DESIGN.md](docs/DESIGN.md) for trust boundaries, transaction ordering, and failure behavior.
+
+## Upstream status
+
+The official project directs feature proposals to [Omarchy Suggestions](https://github.com/basecamp/omarchy/discussions/categories/suggestions). The intended proposal is a community-maintained, USB-less launcher for the official ISO, followed—if maintainers want it—by a small documentation link under Omarchy's existing “Omarchy on…” page. The launcher does not belong in `basecamp/omarchy/install/`, which contains target-side installation steps; ISO orchestration lives in [`omacom-io/omarchy-iso`](https://github.com/omacom-io/omarchy-iso).
+
+No upstream acceptance is claimed. The complete local QEMU matrix and a live
+boot of the unchanged current official ISO are release gates before the
+proposal is posted. See [docs/UPSTREAM.md](docs/UPSTREAM.md) for the verified
+contribution route, release checklist, and discussion draft.
 
 ## License
 
-Use at your own risk. You are responsible for backups and for the disk you select in the installer.
+MIT. See [LICENSE](LICENSE).

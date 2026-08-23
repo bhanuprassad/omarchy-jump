@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+export LC_ALL=C
+umask 077
+
+if [[ $# -ne 4 ]]; then
+  printf 'usage: %s QMP_SOCKET WORK_DIRECTORY RESULT_DIRECTORY SERIAL_LOG\n' \
+    "${0##*/}" >&2
+  exit 1
+fi
+
+qmp_socket="$1"
+work_directory="$2"
+result_directory="$3"
+serial_log="$4"
+screen_ppm="$work_directory/screen.ppm"
+screen_png="$work_directory/screen.png"
+image_command=""
+
+for command_name in grep socat tesseract timeout; do
+  command -v "$command_name" >/dev/null 2>&1 || {
+    printf 'missing official-live driver dependency: %s\n' "$command_name" >&2
+    exit 1
+  }
+done
+if command -v magick >/dev/null 2>&1; then
+  image_command=magick
+elif command -v convert >/dev/null 2>&1; then
+  image_command=convert
+else
+  printf 'missing official-live driver dependency: ImageMagick\n' >&2
+  exit 1
+fi
+
+qmp() {
+  local command="$1"
+
+  printf '{"execute":"qmp_capabilities"}\n{"execute":%s}\n' "$command" |
+    timeout 8 socat -t 4 - "UNIX-CONNECT:$qmp_socket" 2>/dev/null
+}
+
+wait_for_qmp() {
+  local waited=0
+
+  until [[ -S "$qmp_socket" ]]; do
+    ((waited < 30)) || {
+      printf 'QMP socket did not appear: %s\n' "$qmp_socket" >&2
+      return 1
+    }
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+
+screendump() {
+  qmp "\"screendump\", \"arguments\": {\"filename\": \"$screen_ppm\"}" >/dev/null
+}
+
+ocr_screen() {
+  screendump
+  [[ -s "$screen_ppm" ]] || return 0
+  "$image_command" "$screen_ppm" -colorspace gray -negate -resize 150% "$screen_png" \
+    2>/dev/null || return 0
+  tesseract "$screen_png" - --psm 6 2>/dev/null || true
+}
+
+capture_screen() {
+  local destination="$1"
+
+  screendump
+  [[ -s "$screen_ppm" ]] || return 0
+  "$image_command" "$screen_ppm" "$destination" 2>/dev/null
+}
+
+wait_for_screen() {
+  local pattern="$1"
+  local timeout_seconds="$2"
+  local waited=0
+
+  until ocr_screen | grep -Eqi -- "$pattern"; do
+    ((waited < timeout_seconds)) || {
+      capture_screen "$result_directory/official-live-timeout.png" || true
+      printf 'timed out waiting for official live screen: %s\n' "$pattern" >&2
+      return 1
+    }
+    sleep 3
+    waited=$((waited + 3))
+  done
+}
+
+wait_for_serial() {
+  local marker="$1"
+  local timeout_seconds="$2"
+  local waited=0
+
+  until grep -Fq -- "$marker" "$serial_log" 2>/dev/null; do
+    ((waited < timeout_seconds)) || {
+      printf 'timed out waiting for serial marker: %s\n' "$marker" >&2
+      return 1
+    }
+    sleep 2
+    waited=$((waited + 2))
+  done
+}
+
+press() {
+  local chord="$1"
+  local part=""
+  local json=""
+  local -a parts=()
+
+  IFS='-' read -ra parts <<<"$chord"
+  for part in "${parts[@]}"; do
+    json+="{\"type\":\"qcode\",\"data\":\"$part\"},"
+  done
+  qmp "\"send-key\", \"arguments\": {\"keys\": [${json%,}]}" >/dev/null
+}
+
+type_text() {
+  local value="$1"
+  local character=""
+  local index=0
+
+  for ((index = 0; index < ${#value}; index++)); do
+    character="${value:index:1}"
+    case "$character" in
+      [a-z0-9]) press "$character" ;;
+      [A-Z]) press "shift-${character,,}" ;;
+      " ") press spc ;;
+      .) press dot ;;
+      ,) press comma ;;
+      -) press minus ;;
+      _) press shift-minus ;;
+      /) press slash ;;
+      :) press shift-semicolon ;;
+      @) press shift-2 ;;
+      \|) press shift-backslash ;;
+      \;) press semicolon ;;
+      "'") press apostrophe ;;
+      '"') press shift-apostrophe ;;
+      =) press equal ;;
+      +) press shift-equal ;;
+      '%') press shift-5 ;;
+      '&') press shift-7 ;;
+      '*') press shift-8 ;;
+      '(') press shift-9 ;;
+      ')') press shift-0 ;;
+      '<') press shift-comma ;;
+      '>') press shift-dot ;;
+      '!') press shift-1 ;;
+      '#') press shift-3 ;;
+      '$') press shift-4 ;;
+      '?') press shift-slash ;;
+      '~') press shift-grave_accent ;;
+      \\) press backslash ;;
+      '[') press bracket_left ;;
+      ']') press bracket_right ;;
+      '{') press shift-bracket_left ;;
+      '}') press shift-bracket_right ;;
+      *)
+        printf 'unsupported QMP typing character: %q\n' "$character" >&2
+        return 1
+        ;;
+    esac
+    sleep 0.025
+  done
+}
+
+type_command() {
+  type_text "$1"
+  press ret
+  sleep 1
+}
+
+wait_for_qmp
+printf 'waiting for unchanged official ISO live greeter\n'
+wait_for_screen 'Beautiful.*Opinionated|Opinionated' 1200
+capture_screen "$result_directory/official-live-greeter.png"
+
+# Do not begin the installer. Switch away from its greeter to a live TTY.
+press ctrl-alt-f2
+wait_for_screen 'login:|root@|root.*~.*#' 90
+live_screen="$(ocr_screen)"
+if grep -Eqi 'login:' <<<"$live_screen"; then
+  type_text root
+  press ret
+  sleep 3
+fi
+
+type_command 'echo QEMU_OFFICIAL_LIVE_BOOTED >/dev/ttyS0'
+wait_for_serial QEMU_OFFICIAL_LIVE_BOOTED 30
+type_command 'cat /etc/os-release >/dev/ttyS0'
+type_command 'findmnt -rn -S /dev/vda1 >/dev/ttyS0'
+type_command 'if findmnt -rn -S /dev/vda1 | grep -q .; then echo QEMU_OFFICIAL_SOURCE_RELEASED:FAIL >/dev/ttyS0; else echo QEMU_OFFICIAL_SOURCE_RELEASED:PASS >/dev/ttyS0; fi'
+wait_for_serial QEMU_OFFICIAL_SOURCE_RELEASED: 30
+if grep -Fq 'QEMU_OFFICIAL_SOURCE_RELEASED:FAIL' "$serial_log"; then
+  capture_screen "$result_directory/official-live-source-still-mounted.png" || true
+  printf 'official live environment retained the staged host filesystem\n' >&2
+  exit 1
+fi
+capture_screen "$result_directory/official-live-shell.png"
+
+type_command 'systemctl reboot'
+wait_for_serial QEMU_OFFICIAL_RETURN:PASS 600
+printf 'official ISO live boot, source release, return, and rollback observed\n'

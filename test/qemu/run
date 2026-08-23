@@ -1,0 +1,402 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+export LC_ALL=C
+umask 077
+
+if [[ $# -ne 5 ]]; then
+  printf 'usage: %s NAME BASE_IMAGE PAYLOAD_ISO RESULT_DIR EXPECTATION\n' "${0##*/}" >&2
+  exit 1
+fi
+
+name="$1"
+base_image_input="$2"
+payload_iso_input="$3"
+[[ -f "$base_image_input" && -r "$base_image_input" ]] || {
+  printf 'base image is not a readable regular file: %s\n' "$base_image_input" >&2
+  exit 1
+}
+[[ -f "$payload_iso_input" && -r "$payload_iso_input" ]] || {
+  printf 'payload ISO is not a readable regular file: %s\n' "$payload_iso_input" >&2
+  exit 1
+}
+base_image="$(readlink -f -- "$base_image_input")"
+payload_iso="$(readlink -f -- "$payload_iso_input")"
+result_dir="$4"
+expectation="$5"
+ovmf_code="${OMARCHY_OVMF_CODE:-}"
+ovmf_vars="${OMARCHY_OVMF_VARS:-}"
+qemu_binary="${OMARCHY_QEMU_BINARY:-}"
+official_source_dir="${OMARCHY_OFFICIAL_SOURCE_DIR:-}"
+
+if [[ -z "$qemu_binary" ]]; then
+  if command -v qemu-system-x86_64 >/dev/null 2>&1; then
+    qemu_binary="$(command -v qemu-system-x86_64)"
+  elif [[ -x /usr/libexec/qemu-kvm ]]; then
+    qemu_binary=/usr/libexec/qemu-kvm
+  else
+    printf 'no x86_64 QEMU binary found; set OMARCHY_QEMU_BINARY\n' >&2
+    exit 1
+  fi
+fi
+[[ -x "$qemu_binary" ]] || {
+  printf 'QEMU binary is not executable: %s\n' "$qemu_binary" >&2
+  exit 1
+}
+[[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] || {
+  printf '/dev/kvm is unavailable; the destructive matrix requires explicit KVM access and does not silently fall back to TCG\n' >&2
+  exit 1
+}
+
+if [[ -n "$ovmf_code" || -n "$ovmf_vars" ]]; then
+  [[ -r "$ovmf_code" && -r "$ovmf_vars" ]] || {
+    printf 'OMARCHY_OVMF_CODE and OMARCHY_OVMF_VARS must both name readable files\n' >&2
+    exit 1
+  }
+else
+  for firmware_pair in \
+    /usr/share/OVMF/OVMF_CODE_4M.secboot.fd:/usr/share/OVMF/OVMF_VARS_4M.fd \
+    /usr/share/edk2/ovmf/OVMF_CODE.secboot.fd:/usr/share/edk2/ovmf/OVMF_VARS.fd \
+    /usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd:/usr/share/edk2/x64/OVMF_VARS.4m.fd; do
+    candidate_code="${firmware_pair%%:*}"
+    candidate_vars="${firmware_pair#*:}"
+    if [[ -r "$candidate_code" && -r "$candidate_vars" ]]; then
+      ovmf_code="$candidate_code"
+      ovmf_vars="$candidate_vars"
+      break
+    fi
+  done
+  [[ -n "$ovmf_code" && -n "$ovmf_vars" ]] || {
+    printf 'no Secure-Boot-capable OVMF code plus empty variable-store pair found; set OMARCHY_OVMF_CODE and OMARCHY_OVMF_VARS\n' >&2
+    exit 1
+  }
+fi
+
+case "$expectation" in
+  pass | reject | secureboot-reject | usb-pass | oneshot-pass | official-oneshot-pass) ;;
+  *)
+    printf 'invalid expectation: %s\n' "$expectation" >&2
+    exit 1
+    ;;
+esac
+
+case "$name" in
+  ubuntu | debian)
+    install_command='apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --yes curl gnupg efibootmgr grub-common mokutil util-linux'
+    ;;
+  fedora)
+    install_command='dnf install --assumeyes curl gnupg2 efibootmgr grub2-tools-extra mokutil util-linux btrfs-progs'
+    ;;
+  rocky | alma)
+    install_command='dnf install --assumeyes curl gnupg2 efibootmgr grub2-tools-extra mokutil util-linux'
+    ;;
+  *)
+    printf 'unknown QEMU guest: %s\n' "$name" >&2
+    exit 1
+    ;;
+esac
+if [[ "$expectation" == "oneshot-pass" ]]; then
+  install_command+=' busybox-static cpio xorriso'
+fi
+
+[[ ! -e "$result_dir" && ! -L "$result_dir" ]] || {
+  printf 'QEMU row result directory must be fresh: %s\n' "$result_dir" >&2
+  exit 1
+}
+mkdir -m 0700 -- "$result_dir"
+[[ -d "$result_dir" && ! -L "$result_dir" ]] || {
+  printf 'QEMU result path is not a real directory: %s\n' "$result_dir" >&2
+  exit 1
+}
+[[ "$(stat -c '%u' -- "$result_dir")" == "$EUID" ]] || {
+  printf 'QEMU result directory is not owned by uid %s: %s\n' "$EUID" "$result_dir" >&2
+  exit 1
+}
+result_dir="$(readlink -f -- "$result_dir")"
+work_dir="$result_dir/work"
+mkdir -p "$work_dir"
+
+overlay="$work_dir/root.qcow2"
+seed_iso="$work_dir/seed.iso"
+vars_file="$work_dir/OVMF_VARS.fd"
+serial_log="$result_dir/serial.log"
+user_data="$work_dir/user-data"
+meta_data="$work_dir/meta-data"
+usb_image=""
+qemu_extra_args=()
+qemu_memory=4096
+qemu_smp=2
+qemu_timeout=25m
+qmp_directory=""
+qmp_socket=""
+driver_status=not-run
+official_iso_sha256=missing
+official_signature_sha256=missing
+started_at="$(date --iso-8601=seconds)"
+base_image_sha256="$(sha256sum "$base_image" | awk '{ print $1 }')"
+base_image_bytes="$(stat -c '%s' -- "$base_image")"
+payload_sha256="$(sha256sum "$payload_iso" | awk '{ print $1 }')"
+payload_bytes="$(stat -c '%s' -- "$payload_iso")"
+ovmf_code_sha256="$(sha256sum "$ovmf_code" | awk '{ print $1 }')"
+ovmf_vars_template_sha256="$(sha256sum "$ovmf_vars" | awk '{ print $1 }')"
+qemu_binary_sha256="$(sha256sum "$qemu_binary" | awk '{ print $1 }')"
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+git_commit="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || printf unknown)"
+if [[ -n "$(git -C "$repo_root" status --porcelain 2>/dev/null || printf unknown)" ]]; then
+  git_dirty=1
+else
+  git_dirty=0
+fi
+
+write_result() {
+  local exit_status=$?
+  local result_status=FAIL
+  local vars_final_sha256=missing
+  local serial_sha256=missing
+  local temporary=""
+
+  trap - EXIT
+  set +e
+  ((exit_status == 0)) && result_status=PASS
+  if [[ -f "$vars_file" ]]; then
+    vars_final_sha256="$(sha256sum "$vars_file" | awk '{ print $1 }')"
+  fi
+  if [[ -f "$serial_log" ]]; then
+    serial_sha256="$(sha256sum "$serial_log" | awk '{ print $1 }')"
+  fi
+  temporary="$(mktemp "$result_dir/.result.env.XXXXXX")"
+  {
+    printf 'schema=1\n'
+    printf 'guest=%s\n' "$name"
+    printf 'expectation=%s\n' "$expectation"
+    printf 'status=%s\n' "$result_status"
+    printf 'exit_status=%s\n' "$exit_status"
+    printf 'qemu_exit_status=%s\n' "${qemu_status:-not-started}"
+    printf 'driver_exit_status=%s\n' "$driver_status"
+    printf 'started_at=%s\n' "$started_at"
+    printf 'finished_at=%s\n' "$(date --iso-8601=seconds)"
+    printf 'git_commit=%s\n' "$git_commit"
+    printf 'git_dirty=%s\n' "$git_dirty"
+    printf 'base_image_bytes=%s\n' "$base_image_bytes"
+    printf 'base_image_sha256=%s\n' "$base_image_sha256"
+    printf 'payload_bytes=%s\n' "$payload_bytes"
+    printf 'payload_sha256=%s\n' "$payload_sha256"
+    printf 'ovmf_code_sha256=%s\n' "$ovmf_code_sha256"
+    printf 'ovmf_vars_template_sha256=%s\n' "$ovmf_vars_template_sha256"
+    printf 'ovmf_vars_final_sha256=%s\n' "$vars_final_sha256"
+    printf 'qemu_binary_sha256=%s\n' "$qemu_binary_sha256"
+    printf 'serial_log_sha256=%s\n' "$serial_sha256"
+    printf 'official_iso_sha256=%s\n' "$official_iso_sha256"
+    printf 'official_signature_sha256=%s\n' "$official_signature_sha256"
+  } >"$temporary"
+  chmod 0600 -- "$temporary"
+  mv -T -- "$temporary" "$result_dir/result.env"
+  if [[ -n "$qmp_directory" && -d "$qmp_directory" ]]; then
+    rm -f -- "$qmp_socket" "$qmp_directory/screen.ppm" "$qmp_directory/screen.png"
+    rmdir -- "$qmp_directory" 2>/dev/null || true
+  fi
+  exit "$exit_status"
+}
+trap write_result EXIT
+
+if [[ "$expectation" == "usb-pass" ]]; then
+  usb_image="$work_dir/blank-removable-usb.raw"
+  qemu-img create -q -f raw "$usb_image" 64M
+  qemu_extra_args+=(
+    -device "qemu-xhci,id=usb_controller"
+    -drive "if=none,id=usb_media,format=raw,file=$usb_image"
+    -device "usb-storage,bus=usb_controller.0,drive=usb_media,serial=OMARCHYJUMPTEST,removable=on"
+  )
+fi
+if [[ "$expectation" == "official-oneshot-pass" ]]; then
+  [[ -n "$official_source_dir" && -d "$official_source_dir" && ! -L "$official_source_dir" ]] || {
+    printf 'official one-shot mode requires a real OMARCHY_OFFICIAL_SOURCE_DIR\n' >&2
+    exit 1
+  }
+  [[ "$official_source_dir" != *,* && "$official_source_dir" != *$'\n'* ]] || {
+    printf 'official source directory contains characters unsafe for QEMU -fsdev\n' >&2
+    exit 1
+  }
+  official_iso="$official_source_dir/omarchy-4.0.0.iso"
+  official_signature="$official_source_dir/omarchy-4.0.0.iso.sig"
+  [[ -f "$official_iso" && ! -L "$official_iso" ]] || {
+    printf 'official source directory is missing omarchy-4.0.0.iso\n' >&2
+    exit 1
+  }
+  [[ -f "$official_signature" && ! -L "$official_signature" ]] || {
+    printf 'official source directory is missing omarchy-4.0.0.iso.sig\n' >&2
+    exit 1
+  }
+  official_iso_sha256="$(sha256sum "$official_iso" | awk '{ print $1 }')"
+  official_signature_sha256="$(sha256sum "$official_signature" | awk '{ print $1 }')"
+  qemu_memory=9216
+  qemu_smp=4
+  qemu_timeout=35m
+  qmp_directory="$(mktemp -d /tmp/omarchy-jump-qmp.XXXXXX)"
+  qmp_socket="$qmp_directory/control.sock"
+  qemu_extra_args+=(
+    -fsdev "local,id=official_source,path=$official_source_dir,security_model=none,readonly=on,multidevs=remap"
+    -device "virtio-9p-pci,fsdev=official_source,mount_tag=omarchy_official"
+    -device virtio-vga
+    -qmp "unix:$qmp_socket,server=on,wait=off"
+  )
+fi
+
+base_format="$(qemu-img info "$base_image" | sed -n 's/^file format: //p' | head -n 1)"
+test -n "$base_format"
+qemu-img create -q -f qcow2 -F "$base_format" -b "$base_image" "$overlay" 24G
+cp -- "$ovmf_vars" "$vars_file"
+
+printf 'instance-id: omarchy-jump-%s-%s\nlocal-hostname: omarchy-%s\n' "$name" "$(date +%s)" "$name" >"$meta_data"
+
+cat >"$user_data" <<EOF
+#cloud-config
+write_files:
+  - path: /usr/local/sbin/omarchy-jump-qemu-bootstrap
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -Eeuo pipefail
+      exec > >(tee -a /dev/ttyS0) 2>&1
+      echo QEMU_BOOTSTRAP_BEGIN:$name
+      $install_command
+      printf '%s\\n' '$expectation' > /etc/omarchy-jump-qemu-expect
+      printf '%s\\n' '$name' > /etc/omarchy-jump-qemu-name
+      install -m 0755 /mnt/omarchy-payload/repo/test/qemu/guest-stage /usr/local/sbin/omarchy-jump-guest-stage
+      cat > /etc/systemd/system/omarchy-jump-qemu.service <<'UNIT'
+      [Unit]
+      Description=Omarchy Jump QEMU guest test
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/omarchy-jump-guest-stage
+
+      [Install]
+      WantedBy=multi-user.target
+      UNIT
+      systemctl enable omarchy-jump-qemu.service
+      esp_device="\$(lsblk -rpno NAME,PARTTYPE | awk 'toupper(\$2) == "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" { print \$1; exit }')"
+      test -b "\$esp_device"
+      mkdir -p /boot/efi
+      mountpoint -q /boot/efi || mount "\$esp_device" /boot/efi
+      vendor='$name'
+      test "\$vendor" != alma || vendor=almalinux
+      vendor_directory="/boot/efi/EFI/\$vendor"
+      test -d "\$vendor_directory"
+      loader=""
+      for loader_name in shimx64.efi shim.efi grubx64.efi; do
+        loader="\$(find "\$vendor_directory" -maxdepth 1 -type f -iname "\$loader_name" -print -quit)"
+        test -z "\$loader" || break
+      done
+      test -n "\$loader"
+      parent="/dev/\$(lsblk -ndo PKNAME "\$esp_device")"
+      part_number="\$(lsblk -ndo PARTN "\$esp_device")"
+      loader="\${loader#/boot/efi}"
+      loader="\${loader//\\//\\\\}"
+      label="omarchy-jump-$name"
+      efibootmgr --create --disk "\$parent" --part "\$part_number" --label "\$label" --loader "\$loader"
+      boot_number="\$(efibootmgr | awk -v label="\$label" '\$0 ~ label { value=\$1; sub(/^Boot/, "", value); sub(/[*].*$/, "", value); print value; exit }')"
+      test -n "\$boot_number"
+      efibootmgr --bootnext "\$boot_number"
+      echo QEMU_BOOTSTRAP_REBOOT:BootNext=\$boot_number
+      systemctl reboot
+runcmd:
+  - [ mkdir, -p, /mnt/omarchy-payload ]
+  - [ mount, -L, OMARCHY_PAYLOAD, /mnt/omarchy-payload ]
+  - [ /usr/local/sbin/omarchy-jump-qemu-bootstrap ]
+EOF
+
+xorriso -as mkisofs -quiet -R -J -V cidata -o "$seed_iso" "$user_data" "$meta_data"
+: >"$serial_log"
+
+printf 'starting %s QEMU guest (expect=%s)\n' "$name" "$expectation"
+qemu_command=(
+  timeout --foreground "$qemu_timeout" "$qemu_binary"
+  -name "omarchy-jump-$name"
+  -machine "q35,smm=on,accel=kvm"
+  -global "driver=cfi.pflash01,property=secure,value=on"
+  -cpu host
+  -smp "$qemu_smp"
+  -m "$qemu_memory"
+  -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code"
+  -drive "if=pflash,format=raw,file=$vars_file"
+  -drive "if=virtio,format=qcow2,file=$overlay"
+  -drive "if=none,id=seed,format=raw,readonly=on,file=$seed_iso"
+  -device "virtio-scsi-pci,id=scsi"
+  -device "scsi-cd,drive=seed"
+  -drive "if=none,id=payload,format=raw,readonly=on,file=$payload_iso"
+  -device "scsi-cd,drive=payload"
+  "${qemu_extra_args[@]}"
+  -netdev "user,id=net0"
+  -device "virtio-net-pci,netdev=net0"
+  -display none
+  -monitor none
+  -serial "file:$serial_log"
+)
+set +e
+if [[ "$expectation" == "official-oneshot-pass" ]]; then
+  "${qemu_command[@]}" &
+  qemu_process=$!
+  "$repo_root/test/qemu/drive-official-live" "$qmp_socket" "$qmp_directory" \
+    "$result_dir" "$serial_log"
+  driver_status=$?
+  if ((driver_status != 0)); then
+    printf '{"execute":"qmp_capabilities"}\n{"execute":"quit"}\n' |
+      timeout 8 socat -t 4 - "UNIX-CONNECT:$qmp_socket" >/dev/null 2>&1 || true
+    if kill -0 "$qemu_process" 2>/dev/null; then
+      kill "$qemu_process" 2>/dev/null || true
+    fi
+  fi
+  wait "$qemu_process"
+  qemu_status=$?
+else
+  "${qemu_command[@]}"
+  qemu_status=$?
+fi
+set -e
+
+if [[ "$driver_status" != not-run ]] && ((driver_status != 0)); then
+  printf 'official live-console driver exited with status %s\n' "$driver_status" >&2
+  tail -n 200 "$serial_log" >&2
+  exit 1
+fi
+if ((qemu_status != 0)); then
+  printf '%s QEMU exited with status %s\n' "$name" "$qemu_status" >&2
+  tail -n 160 "$serial_log" >&2
+  exit 1
+fi
+if ! grep -Fq 'QEMU_RESULT:PASS' "$serial_log"; then
+  printf '%s guest did not report PASS\n' "$name" >&2
+  tail -n 200 "$serial_log" >&2
+  exit 1
+fi
+
+if [[ "$expectation" == "usb-pass" ]]; then
+  expected_iso="$work_dir/expected-usb.iso"
+  xorriso -osirrox on -indev "$payload_iso" -extract /fixture/omarchy-test.iso "$expected_iso" >/dev/null 2>&1
+  iso_bytes="$(stat -c '%s' -- "$expected_iso")"
+  expected_sha256="$(sha256sum "$expected_iso" | awk '{ print $1 }')"
+  actual_sha256="$(head -c "$iso_bytes" -- "$usb_image" | sha256sum | awk '{ print $1 }')"
+  [[ "$actual_sha256" == "$expected_sha256" ]] || {
+    printf 'host-side USB read-back mismatch\nexpected: %s\nactual:   %s\n' "$expected_sha256" "$actual_sha256" >&2
+    exit 1
+  }
+  printf 'iso_bytes=%s\nexpected_sha256=%s\nactual_sha256=%s\n' \
+    "$iso_bytes" "$expected_sha256" "$actual_sha256" >"$result_dir/usb-readback.env"
+  grep -Fq 'QEMU_USB_WRITE:PASS' "$serial_log"
+fi
+if [[ "$expectation" == "oneshot-pass" ]]; then
+  grep -Fq 'QEMU_ONESHOT_FIXTURE_BOOTED' "$serial_log"
+  grep -Fq 'QEMU_ONESHOT_RETURN:PASS' "$serial_log"
+fi
+if [[ "$expectation" == "official-oneshot-pass" ]]; then
+  grep -Fq 'QEMU_OFFICIAL_LIVE_BOOTED' "$serial_log"
+  grep -Fq 'QEMU_OFFICIAL_SOURCE_RELEASED:PASS' "$serial_log"
+  grep -Fq 'QEMU_OFFICIAL_RETURN:PASS' "$serial_log"
+  test -s "$result_dir/official-live-greeter.png"
+  test -s "$result_dir/official-live-shell.png"
+fi
+
+printf '%s QEMU guest passed; log: %s\n' "$name" "$serial_log"

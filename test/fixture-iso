@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016
+
+set -euo pipefail
+export LC_ALL=C
+umask 077
+
+if [[ $# -ne 1 ]]; then
+  printf 'usage: %s OUTPUT_DIRECTORY\n' "${0##*/}" >&2
+  exit 1
+fi
+
+output_dir="$1"
+work_dir="$(mktemp -d)"
+gnupg_home="$output_dir/gnupg"
+
+cleanup() {
+  rm -rf -- "$work_dir"
+}
+trap cleanup EXIT
+
+command -v gpg >/dev/null 2>&1 || {
+  printf 'missing test dependency: gpg\n' >&2
+  exit 1
+}
+command -v xorriso >/dev/null 2>&1 || {
+  printf 'missing test dependency: xorriso\n' >&2
+  exit 1
+}
+
+mkdir -p "$output_dir" "$gnupg_home"
+chmod 0700 "$gnupg_home"
+mkdir -p "$work_dir/tree/boot/grub" "$work_dir/tree/arch/boot/x86_64" "$work_dir/tree/arch/x86_64"
+
+printf 'not-a-real-kernel\n' >"$work_dir/tree/arch/boot/x86_64/vmlinuz-linux-t2"
+printf 'not-a-real-initramfs\n' >"$work_dir/tree/arch/boot/x86_64/initramfs-linux-t2.img"
+dd if=/dev/zero of="$work_dir/tree/arch/x86_64/airootfs.sfs" bs=1M count=1 status=none
+printf '%s\n' \
+  "menuentry \"Omarchy test fixture\" --class arch --id 'archlinux' {" \
+  '  linux /arch/boot/x86_64/vmlinuz-linux-t2 archisobasedir=arch img_dev=UUID=${archiso_img_dev_uuid} img_loop="${iso_path}" quiet' \
+  '  initrd /arch/boot/x86_64/initramfs-linux-t2.img' \
+  '}' >"$work_dir/tree/boot/grub/loopback.cfg"
+
+xorriso -as mkisofs -quiet -R -J -V OMARCHY_JUMP_TEST \
+  -o "$output_dir/omarchy-test.iso" "$work_dir/tree"
+
+if ! gpg --batch --homedir "$gnupg_home" --list-secret-keys test@omarchy-jump.invalid >/dev/null 2>&1; then
+  gpg --batch --homedir "$gnupg_home" --pinentry-mode loopback --passphrase '' \
+    --quick-generate-key 'Omarchy Jump Test <test@omarchy-jump.invalid>' ed25519 sign 0
+fi
+
+fingerprint="$(gpg --batch --homedir "$gnupg_home" --with-colons --list-secret-keys test@omarchy-jump.invalid | awk -F: '$1 == "fpr" { print $10; exit }')"
+gpg --batch --homedir "$gnupg_home" --armor --export "$fingerprint" >"$output_dir/test-release.asc"
+gpg --batch --homedir "$gnupg_home" --yes --pinentry-mode loopback --passphrase '' --local-user "$fingerprint" \
+  --output "$output_dir/omarchy-test.iso.sig" --detach-sign "$output_dir/omarchy-test.iso"
+printf '%s\n' "$fingerprint" >"$output_dir/test-release.fingerprint"
+
+printf 'fixture ISO: %s\n' "$output_dir/omarchy-test.iso"
+printf 'test fingerprint: %s\n' "$fingerprint"

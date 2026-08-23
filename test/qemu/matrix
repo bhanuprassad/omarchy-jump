@@ -1,0 +1,346 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+export LC_ALL=C
+umask 077
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+official_release_fingerprint="40DFB630FF42BCFFB047046CF0134EE680CAC571"
+official_release_sha256="9224fab3720560f771969a99a499e5f7e0f8e2d6a0681d872d52f05fb5003da4"
+official_signature_sha256="05a2765f7ec223473e1390c608ea1fa771fdabf9f90287fe5b448d7c32ceb727"
+cache_dir="${OMARCHY_QEMU_CACHE:-/tmp/omarchy-jump-qemu-cache}"
+run_root="${OMARCHY_QEMU_RESULTS:-$repo_root/test-runs/qemu-$(date +%Y%m%d-%H%M%S)}"
+
+prepare_private_directory() {
+  local directory="$1"
+  local policy="${2:-reuse}"
+  local owner=""
+  local existing=""
+
+  [[ "$policy" == reuse || "$policy" == empty ]] || {
+    printf 'invalid private-directory policy: %s\n' "$policy" >&2
+    return 1
+  }
+
+  [[ ! -L "$directory" ]] || {
+    printf 'refusing symlinked test directory: %s\n' "$directory" >&2
+    return 1
+  }
+  mkdir -p -- "$directory"
+  [[ -d "$directory" && ! -L "$directory" ]] || {
+    printf 'test path is not a real directory: %s\n' "$directory" >&2
+    return 1
+  }
+  owner="$(stat -c '%u' -- "$directory")"
+  [[ "$owner" == "$EUID" ]] || {
+    printf 'test directory is not owned by uid %s: %s\n' "$EUID" "$directory" >&2
+    return 1
+  }
+  chmod 0700 -- "$directory"
+  if [[ "$policy" == empty ]]; then
+    existing="$(find "$directory" -mindepth 1 -maxdepth 1 -print -quit)"
+    [[ -z "$existing" ]] || {
+      printf 'QEMU result directory must be empty: %s\n' "$directory" >&2
+      return 1
+    }
+  fi
+}
+
+prepare_private_directory "$cache_dir"
+prepare_private_directory "$run_root" empty
+exec {cache_lock_fd}>"$cache_dir/.lock"
+flock "$cache_lock_fd"
+
+selected() {
+  local wanted="$1"
+  local requested=""
+
+  (($# >= 1)) || return 1
+  if (($# == 1)); then
+    [[ "$wanted" != official ]]
+    return
+  fi
+  shift
+  for requested in "$@"; do
+    [[ "$requested" == "$wanted" ]] && return 0
+  done
+  return 1
+}
+
+if (($# > 0)); then
+  for requested in "$@"; do
+    case "$requested" in
+      ubuntu | debian | alma | fedora | rocky | secureboot | usb | oneshot | official) ;;
+      *)
+        printf 'unknown matrix guest: %s\n' "$requested" >&2
+        exit 1
+        ;;
+    esac
+  done
+fi
+
+fetch_image() {
+  local name="$1"
+  local url="$2"
+  local algorithm="$3"
+  local expected="$4"
+  local destination="$cache_dir/${url##*/}"
+  local temporary=""
+  local actual=""
+
+  [[ "${url##*/}" =~ ^[A-Za-z0-9._+-]+$ ]] || {
+    printf 'unsafe image filename in URL: %s\n' "$url" >&2
+    return 1
+  }
+  if [[ -e "$destination" || -L "$destination" ]]; then
+    [[ -f "$destination" && ! -L "$destination" ]] || {
+      printf 'cached image is not a regular non-symlink file: %s\n' "$destination" >&2
+      return 1
+    }
+    [[ "$(stat -c '%u:%h' -- "$destination")" == "$EUID:1" ]] || {
+      printf 'cached image must be owned by uid %s with one hard link: %s\n' "$EUID" "$destination" >&2
+      return 1
+    }
+  else
+    printf 'downloading %s from %s\n' "$name" "$url" >&2
+    temporary="$(mktemp "$cache_dir/.${name}.download.XXXXXX")"
+    if ! curl --proto '=https' --tlsv1.2 --fail --location --retry 4 \
+      --output "$temporary" "$url"; then
+      rm -f -- "$temporary"
+      return 1
+    fi
+    chmod 0600 -- "$temporary"
+    case "$algorithm" in
+      sha256) actual="$(sha256sum "$temporary" | awk '{ print $1 }')" ;;
+      sha512) actual="$(sha512sum "$temporary" | awk '{ print $1 }')" ;;
+      *)
+        printf 'unsupported digest: %s\n' "$algorithm" >&2
+        rm -f -- "$temporary"
+        return 1
+        ;;
+    esac
+    if [[ "$actual" != "$expected" ]]; then
+      printf '%s downloaded image digest mismatch\nexpected: %s\nactual:   %s\n' \
+        "$name" "$expected" "$actual" >&2
+      rm -f -- "$temporary"
+      return 1
+    fi
+    mv -T -- "$temporary" "$destination"
+  fi
+  case "$algorithm" in
+    sha256) actual="$(sha256sum "$destination" | awk '{ print $1 }')" ;;
+    sha512) actual="$(sha512sum "$destination" | awk '{ print $1 }')" ;;
+    *)
+      printf 'unsupported digest: %s\n' "$algorithm" >&2
+      return 1
+      ;;
+  esac
+  if [[ "$actual" != "$expected" ]]; then
+    printf '%s image digest mismatch\nexpected: %s\nactual:   %s\n' "$name" "$expected" "$actual" >&2
+    return 1
+  fi
+  chmod 0600 -- "$destination"
+  printf '%s\n' "$destination"
+}
+
+prepare_official_source() {
+  local iso="${OMARCHY_OFFICIAL_ISO:-/tmp/omarchy-4.0.0.iso}"
+  local signature="${OMARCHY_OFFICIAL_SIGNATURE:-${iso}.sig}"
+  local source_directory="$run_root/official-source"
+  local verify_home="$run_root/official-host-verification"
+  local status_file="$verify_home/status"
+  local iso_sha256=""
+  local signature_sha256=""
+
+  [[ -f "$iso" && ! -L "$iso" ]] || {
+    printf 'official ISO must be a regular non-symlink file: %s\n' "$iso" >&2
+    return 1
+  }
+  [[ -f "$signature" && ! -L "$signature" ]] || {
+    printf 'official detached signature must be a regular non-symlink file: %s\n' \
+      "$signature" >&2
+    return 1
+  }
+  iso_sha256="$(sha256sum "$iso" | awk '{ print $1 }')"
+  signature_sha256="$(sha256sum "$signature" | awk '{ print $1 }')"
+  [[ "$iso_sha256" == "$official_release_sha256" ]] || {
+    printf 'official ISO SHA-256 mismatch\nexpected: %s\nactual:   %s\n' \
+      "$official_release_sha256" "$iso_sha256" >&2
+    return 1
+  }
+  [[ "$signature_sha256" == "$official_signature_sha256" ]] || {
+    printf 'official signature SHA-256 mismatch\nexpected: %s\nactual:   %s\n' \
+      "$official_signature_sha256" "$signature_sha256" >&2
+    return 1
+  }
+
+  prepare_private_directory "$source_directory"
+  prepare_private_directory "$verify_home"
+  gpg --batch --no-options --homedir "$verify_home" \
+    --import "$repo_root/keys/omarchy-release.asc" >/dev/null 2>&1
+  gpgv --status-fd 1 --keyring "$verify_home/pubring.kbx" -- \
+    "$signature" "$iso" >"$status_file" 2>/dev/null
+  grep -Fq "[GNUPG:] VALIDSIG $official_release_fingerprint " "$status_file" || {
+    printf 'official ISO was not signed by the pinned release key\n' >&2
+    return 1
+  }
+
+  ln -- "$iso" "$source_directory/omarchy-4.0.0.iso"
+  ln -- "$signature" "$source_directory/omarchy-4.0.0.iso.sig"
+  printf '%s\n' "$source_directory"
+}
+
+summary_file="$run_root/matrix.tsv"
+printf 'row\tguest\texpectation\tstatus\tresult\n' >"$summary_file"
+passed_rows=()
+failed_rows=()
+
+run_row() {
+  local row="$1"
+  local guest="$2"
+  local image="$3"
+  local expectation="$4"
+  local code="${5-}"
+  local variables="${6-}"
+  local official_source="${7-}"
+  local destination="$run_root/$row"
+  local result_status=""
+
+  if [[ -n "$official_source" ]]; then
+    if OMARCHY_OFFICIAL_SOURCE_DIR="$official_source" \
+      "$repo_root/test/qemu/run" "$guest" "$image" "$payload_iso" \
+      "$destination" "$expectation"; then
+      result_status=PASS
+    else
+      result_status=FAIL
+    fi
+  elif [[ -n "$code" || -n "$variables" ]]; then
+    if OMARCHY_OVMF_CODE="$code" OMARCHY_OVMF_VARS="$variables" \
+      "$repo_root/test/qemu/run" "$guest" "$image" "$payload_iso" \
+      "$destination" "$expectation"; then
+      result_status=PASS
+    else
+      result_status=FAIL
+    fi
+  elif "$repo_root/test/qemu/run" "$guest" "$image" "$payload_iso" \
+    "$destination" "$expectation"; then
+    result_status=PASS
+  else
+    result_status=FAIL
+  fi
+
+  printf '%s\t%s\t%s\t%s\t%s\n' \
+    "$row" "$guest" "$expectation" "$result_status" "$destination/result.env" >>"$summary_file"
+  if [[ "$result_status" == PASS ]]; then
+    passed_rows+=("$row")
+  else
+    failed_rows+=("$row")
+  fi
+}
+
+test_row() {
+  local row="$1"
+  local guest="$2"
+  local url="$3"
+  local algorithm="$4"
+  local expected="$5"
+  local expectation="$6"
+  local code="${7-}"
+  local variables="${8-}"
+  local official_source="${9-}"
+  local image=""
+
+  if image="$(fetch_image "$row" "$url" "$algorithm" "$expected")"; then
+    run_row "$row" "$guest" "$image" "$expectation" "$code" "$variables" \
+      "$official_source"
+  else
+    printf '%s image acquisition or verification failed; continuing matrix\n' "$row" >&2
+    printf '%s\t%s\t%s\tFAIL\timage-verification\n' \
+      "$row" "$guest" "$expectation" >>"$summary_file"
+    failed_rows+=("$row")
+  fi
+}
+
+fixture_dir="$run_root/fixture"
+"$repo_root/test/fixture-iso" "$fixture_dir"
+
+payload_tree="$run_root/payload-tree"
+mkdir -p "$payload_tree/repo" "$payload_tree/fixture"
+rsync -a --exclude .git --exclude test-runs --exclude '*.iso' -- "$repo_root/" "$payload_tree/repo/"
+if selected official "$@"; then
+  rsync -a --exclude .git --exclude test-runs --exclude '*.iso' -- \
+    "$repo_root/" "$payload_tree/repo-official/"
+fi
+cp -a -- "$fixture_dir/omarchy-test.iso" "$fixture_dir/omarchy-test.iso.sig" \
+  "$fixture_dir/test-release.asc" "$fixture_dir/test-release.fingerprint" \
+  "$fixture_dir/gnupg" "$payload_tree/fixture/"
+test_fingerprint="$(tr -d '[:space:]' <"$fixture_dir/test-release.fingerprint")"
+cp -- "$fixture_dir/test-release.asc" "$payload_tree/repo/keys/omarchy-release.asc"
+sed -i "s/$official_release_fingerprint/$test_fingerprint/g" "$payload_tree/repo/omarchy-jump.sh"
+payload_iso="$run_root/payload.iso"
+xorriso -as mkisofs -quiet -R -J -V OMARCHY_PAYLOAD -o "$payload_iso" "$payload_tree"
+
+if selected ubuntu "$@"; then
+  test_row ubuntu ubuntu \
+    https://cloud-images.ubuntu.com/releases/resolute/release-20260731/ubuntu-26.04-server-cloudimg-amd64.img \
+    sha256 9dc7c5363c0146a08ba0c9aa834d82c2c6dfbb1c471ad9a2f0aba1189e21be05 pass
+fi
+if selected debian "$@"; then
+  test_row debian debian \
+    https://cloud.debian.org/images/cloud/trixie/20260819-2575/debian-13-genericcloud-amd64-20260819-2575.qcow2 \
+    sha512 77429b411b39b43f914dc9d14bf34aa315489a1a12b5429f72e5b483bdda23c65698d33443c85d3f3ad7c3a0828ae60845406d6b99646342554d17abae29c2a3 pass
+fi
+if selected alma "$@"; then
+  test_row alma alma \
+    https://repo.almalinux.org/almalinux/10/cloud/x86_64/images/AlmaLinux-10-GenericCloud-ext4-10.2-20260526.0.x86_64.qcow2 \
+    sha256 06e6305fcd5b7dc56c2937b6b127ca8e3c0d7ea8218b5a073d3cd7bf93211e37 pass
+fi
+if selected fedora "$@"; then
+  test_row fedora fedora \
+    https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2 \
+    sha256 28680fe5b371a5a82ebf43a31926e086a168e59949d03969c5093e7071f90b7f reject
+fi
+if selected rocky "$@"; then
+  test_row rocky rocky \
+    https://download.rockylinux.org/pub/rocky/10.2/images/x86_64/Rocky-10-GenericCloud-Base-10.2-20260525.0.x86_64.qcow2 \
+    sha256 9fc9e9ff16888bb68ac39b0392e25c9c92684d50c85f1cce6ab549363bbc4b48 reject
+fi
+if selected secureboot "$@"; then
+  test_row secureboot ubuntu \
+    https://cloud-images.ubuntu.com/releases/resolute/release-20260731/ubuntu-26.04-server-cloudimg-amd64.img \
+    sha256 9dc7c5363c0146a08ba0c9aa834d82c2c6dfbb1c471ad9a2f0aba1189e21be05 \
+    secureboot-reject /usr/share/OVMF/OVMF_CODE_4M.secboot.fd \
+    /usr/share/OVMF/OVMF_VARS_4M.ms.fd
+fi
+if selected usb "$@"; then
+  test_row usb ubuntu \
+    https://cloud-images.ubuntu.com/releases/resolute/release-20260731/ubuntu-26.04-server-cloudimg-amd64.img \
+    sha256 9dc7c5363c0146a08ba0c9aa834d82c2c6dfbb1c471ad9a2f0aba1189e21be05 usb-pass
+fi
+if selected oneshot "$@"; then
+  test_row oneshot ubuntu \
+    https://cloud-images.ubuntu.com/releases/resolute/release-20260731/ubuntu-26.04-server-cloudimg-amd64.img \
+    sha256 9dc7c5363c0146a08ba0c9aa834d82c2c6dfbb1c471ad9a2f0aba1189e21be05 oneshot-pass
+fi
+if selected official "$@"; then
+  if official_source_dir="$(prepare_official_source)"; then
+    test_row official ubuntu \
+      https://cloud-images.ubuntu.com/releases/resolute/release-20260731/ubuntu-26.04-server-cloudimg-amd64.img \
+      sha256 9dc7c5363c0146a08ba0c9aa834d82c2c6dfbb1c471ad9a2f0aba1189e21be05 \
+      official-oneshot-pass '' '' "$official_source_dir"
+  else
+    printf 'official release acquisition or verification failed; continuing matrix\n' >&2
+    printf 'official\tubuntu\tofficial-oneshot-pass\tFAIL\tofficial-verification\n' \
+      >>"$summary_file"
+    failed_rows+=(official)
+  fi
+fi
+
+printf '\nQEMU matrix summary:\n'
+sed -n '1,200p' "$summary_file"
+printf 'QEMU matrix results: %s\n' "$run_root"
+if ((${#failed_rows[@]} > 0)); then
+  printf 'failed rows: %s\n' "${failed_rows[*]}" >&2
+  exit 1
+fi
+printf 'all selected rows passed: %s\n' "${passed_rows[*]}"

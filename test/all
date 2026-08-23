@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+test_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+
+"$test_root/static"
+"$test_root/unit"
+
+printf 'all fast tests passed\n'

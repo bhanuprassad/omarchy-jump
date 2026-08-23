@@ -1,3 +1,7 @@
 *.iso
+*.qcow2
+*.raw
+*.fd
 *~
 .*.swp
+test-runs/
