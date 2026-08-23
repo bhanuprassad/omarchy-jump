@@ -176,9 +176,10 @@ The official project directs feature proposals to [Omarchy Suggestions](https://
 No upstream acceptance is claimed. The clean local QEMU matrix, a one-shot
 live boot of the unchanged current official ISO, and a separate disposable
 full install using the official repository's acceptance harness have passed.
-A tagged release still gates posting the proposal. See
+The immutable `v0.2.0` release is the version proposed to maintainers. See
 [docs/UPSTREAM.md](docs/UPSTREAM.md) for the verified contribution route,
-release checklist, test-composition limitation, and discussion draft.
+completed release checklist, test-composition limitation, and discussion
+draft.
 
 ## License
 

@@ -44,7 +44,7 @@ with `omacom-io/omarchy-iso`; do not place host-side boot orchestration under
   unrelated-one-shot, persistence, signal-cleanup, or artifact-race issue.
 - [x] README, support limits, rollback steps, privacy guidance, license, and
   vulnerability reporting are current.
-- [ ] The standalone repository has a tagged release whose script, pinned key,
+- [x] The standalone repository has a tagged release whose script, pinned key,
   and evidence hashes match the proposal.
 
 Expected safe rejections count as passing their row but do not create a support
@@ -57,8 +57,9 @@ The launcher-matrix results above are bound to commit
 official full-install result is bound to clean commit
 `195599d80281c37cc942c2dbebb44a6ed0292205` in the
 [full-install evidence report](evidence/2026-08-23-full-install.md). Those two
-tests are compositional rather than one continuous VM run. The proposal
-remains blocked on the unchecked tagged-release gate.
+tests are compositional rather than one continuous VM run. Release `v0.2.0`
+is the immutable proposal target. Completing the checklist does not imply
+upstream review, acceptance, support, or endorsement.
 
 ## Suggested discussion draft
 
