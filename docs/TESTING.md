@@ -105,6 +105,9 @@ may contain host-specific paths. Publish a sanitized serial log, `matrix.tsv`,
 and `result.env` only after reviewing them for usernames, cache paths, disk
 serials, firmware identifiers, and credentials.
 
+The repository's current example of a sanitized, commit-bound summary is
+[the 2026-08-22 evidence report](evidence/2026-08-22-qemu.md).
+
 ## What each row proves
 
 For the positive distro rows, the guest boots the distribution's explicit

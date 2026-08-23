@@ -31,18 +31,18 @@ with `omacom-io/omarchy-iso`; do not place host-side boot orchestration under
 
 ## Release gates before posting
 
-- [ ] `./test/all` passes from a clean commit.
-- [ ] The complete `./test/qemu/matrix` passes, including positive,
+- [x] `./test/all` passes from a clean commit.
+- [x] The complete `./test/qemu/matrix` passes, including positive,
   expected-rejection, Secure Boot, USB, and actual synthetic one-shot rows.
-- [ ] Sanitized `matrix.tsv`, per-row `result.env`, and relevant serial markers
+- [x] Sanitized `matrix.tsv`, per-row `result.env`, and relevant serial markers
   are published with hashes and exact cloud-image sources.
-- [ ] The unchanged current official ISO and detached official signature pass
+- [x] The unchanged current official ISO and detached official signature pass
   a real one-shot live-environment boot and return to the host exactly once.
 - [ ] A disposable full-install test uses a newly created target disk and the
   official ISO acceptance path; the installed Omarchy system boots.
-- [ ] A security review finds no signature bypass, GRUB injection, wrong-disk,
+- [x] A security review finds no signature bypass, GRUB injection, wrong-disk,
   unrelated-one-shot, persistence, signal-cleanup, or artifact-race issue.
-- [ ] README, support limits, rollback steps, privacy guidance, license, and
+- [x] README, support limits, rollback steps, privacy guidance, license, and
   vulnerability reporting are current.
 - [ ] The standalone repository has a tagged release whose script, pinned key,
   and evidence hashes match the proposal.
@@ -50,6 +50,11 @@ with `omacom-io/omarchy-iso`; do not place host-side boot orchestration under
 Expected safe rejections count as passing their row but do not create a support
 claim. A synthetic signed fixture proves the launcher's state machine, not the
 official ISO or installer.
+
+The checked results above are bound to commit
+`e09fbb6bf54fb2329002ab5ec0173b7dceda7d17` in the
+[sanitized QEMU evidence report](evidence/2026-08-22-qemu.md). The proposal
+remains blocked on the unchecked full-install and tagged-release gates.
 
 ## Suggested discussion draft
 

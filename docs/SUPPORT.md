@@ -33,6 +33,8 @@ The cloud-image source URLs and expected digests are pinned in
 [`test/qemu/matrix`](../test/qemu/matrix). Reproduce one row or the whole
 matrix as described in [TESTING.md](TESTING.md); each current run writes a
 private `matrix.tsv`, per-row `result.env`, and complete serial log.
+The sanitized clean-commit snapshot is recorded in
+[the 2026-08-22 evidence report](evidence/2026-08-22-qemu.md).
 
 ## What these results do not prove
 

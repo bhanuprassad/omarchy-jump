@@ -1,0 +1,10 @@
+row	guest	expectation	status	result
+ubuntu	ubuntu	pass	PASS	results/ubuntu.env
+debian	debian	pass	PASS	results/debian.env
+alma	alma	pass	PASS	results/alma.env
+fedora	fedora	reject	PASS	results/fedora.env
+rocky	rocky	reject	PASS	results/rocky.env
+secureboot	ubuntu	secureboot-reject	PASS	results/secureboot.env
+usb	ubuntu	usb-pass	PASS	results/usb.env
+oneshot	ubuntu	oneshot-pass	PASS	results/oneshot.env
+official	ubuntu	official-oneshot-pass	PASS	results/official.env
