@@ -18,7 +18,7 @@ screen_ppm="$work_directory/screen.ppm"
 screen_png="$work_directory/screen.png"
 image_command=""
 
-for command_name in grep socat tesseract timeout; do
+for command_name in grep jq socat tesseract timeout; do
   command -v "$command_name" >/dev/null 2>&1 || {
     printf 'missing official-live driver dependency: %s\n' "$command_name" >&2
     exit 1
@@ -175,6 +175,17 @@ type_command() {
 }
 
 wait_for_qmp
+# Both Ubuntu and the live ISO run cloud-init. Once the provisioned Ubuntu
+# service starts, remove its seed so Omarchy cannot replay the host reboot.
+wait_for_serial QEMU_TEST_BEGIN: 900
+qmp '"eject", "arguments": {"device":"seed","force":true}' >/dev/null
+qmp '"query-block"' | jq -es '
+  any(.[] | .return | arrays | .[]; .device == "seed" and (has("inserted") | not))
+' >/dev/null || {
+  printf 'Ubuntu cloud-init seed is still present before official boot\n' >&2
+  exit 1
+}
+printf 'verified Ubuntu cloud-init seed ejected before official boot\n'
 printf 'waiting for unchanged official ISO live greeter\n'
 wait_for_screen 'Linux by DHH' 1200
 capture_screen "$result_directory/official-live-greeter.png"
