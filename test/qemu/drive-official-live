@@ -142,6 +142,7 @@ type_text() {
       =) press equal ;;
       +) press shift-equal ;;
       '%') press shift-5 ;;
+      '^') press shift-6 ;;
       '&') press shift-7 ;;
       '*') press shift-8 ;;
       '(') press shift-9 ;;
