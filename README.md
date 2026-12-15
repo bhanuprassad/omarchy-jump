@@ -123,9 +123,11 @@ The USB option:
 The empty-media requirement is a wrong-disk safeguard, not a promise that raw
 writing is nondestructive: unrecognized residual bytes in the ISO-sized region
 are overwritten and there is no rollback. An interrupted or failed write can
-leave partially written media; rerunning the exact same `--usb` command with
-the same ISO can resume that launcher-owned partial write, otherwise reflash
-the device. After verification,
+leave partially written media. The same `--usb` command can restart the write
+from the beginning only if identity, prefix and signature checks still pass.
+Recovery refuses any child partitions, including those discovered after
+writing a hybrid ISO. If refused, do not boot the device. Verify the device
+independently and use a trusted flashing utility. After verification,
 reboot and choose it from the firmware's one-time boot menu. The USB is normal
 boot media, not swap or temporary RAM; avoiding `copytoram` does not guarantee
 that Omarchy will install successfully on an arbitrarily low-RAM machine. Under
@@ -161,11 +163,13 @@ Omarchy has an upstream plan for a Microsoft-signed shim, signed bootloader, and
 
 Support claims are based on exact QEMU guests and storage layouts, not distro-family labels. See [docs/SUPPORT.md](docs/SUPPORT.md) for the current matrix and rejected configurations. See [docs/TESTING.md](docs/TESTING.md) for reproduction commands and evidence requirements.
 
-Historical sanitized results for Omarchy 4.0.0 are preserved in the
-[launcher QEMU matrix](docs/evidence/2026-08-22-qemu.md) and the separate
-[official full-install result](docs/evidence/2026-08-23-full-install.md). They
-remain 4.0.0 evidence and are not claims for 4.6.1; the updated QEMU gates in
-`test/qemu/` define the 4.6.1 checks and must produce their own evidence run.
+On December 15, 2026, the [4.6.1 launcher test](docs/evidence/2026-12-15-qemu.md)
+booted the signed ISO from Ubuntu 26.04.1, verified the mounted streaming
+medium, returned to Ubuntu and rolled back. A [separate full install](docs/evidence/2026-12-15-full-install.md)
+booted the same ISO directly and installed it on a fresh virtual disk.
+
+The historical [4.0.0 matrix](docs/evidence/2026-08-22-qemu.md) and
+[4.0.0 full install](docs/evidence/2026-08-23-full-install.md) remain available.
 
 ## How it works
 
@@ -183,12 +187,7 @@ See [docs/DESIGN.md](docs/DESIGN.md) for trust boundaries, transaction ordering,
 
 The official project directs feature proposals to [Omarchy Suggestions](https://github.com/basecamp/omarchy/discussions/categories/suggestions). This community-maintained launcher was submitted there as [discussion #7850](https://github.com/basecamp/omarchy/discussions/7850), requesting—if maintainers want it—a small user-driven guide link under Omarchy's existing “Omarchy on…” page. The launcher does not belong in `basecamp/omarchy/install/`, which contains target-side installation steps; ISO orchestration lives in [`omacom-io/omarchy-iso`](https://github.com/omacom-io/omarchy-iso).
 
-No upstream acceptance is claimed. For the historical Omarchy 4.0.0 release,
-the clean local QEMU matrix, a one-shot live boot of the unchanged official
-ISO, and a separate disposable full install using the official repository's
-acceptance harness passed; those results are preserved as 4.0.0 evidence. Work
-for 4.6.1 streaming compatibility updates the launcher and QEMU gates but does
-not rewrite that historical evidence. The immutable
+No upstream acceptance is claimed. The immutable
 [`v0.2.0`](https://github.com/bhanuprassad/omarchy-jump/releases/tag/v0.2.0)
 release is the version proposed to maintainers. See
 [docs/UPSTREAM.md](docs/UPSTREAM.md) for the verified contribution route,

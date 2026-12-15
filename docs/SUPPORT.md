@@ -6,14 +6,18 @@ support claim.
 
 ## Evidence snapshot
 
-The following disposable-QEMU results passed on 2026-08-22 EDT
-(2026-08-23 UTC) for the historical Omarchy 4.0.0 release. Every guest used
-x86-64 Q35/SMM with KVM, a fresh qcow2 overlay, a fresh copy of the selected
-OVMF variable store, its distribution's vendor shim/GRUB UEFI entry, and a
-signed test-only ISO fixture. They are preserved as 4.0.0 evidence; the launcher
-now supports both legacy 4.0.0-style ISOs and newer streaming ISOs including
-4.6.1, and the updated QEMU gates in `test/qemu/` must produce separate evidence
-for 4.6.1 rather than rewriting these results.
+### Omarchy 4.6.1 on December 15, 2026
+
+The [official KVM row](evidence/2026-12-15-qemu.md) passed on Ubuntu 26.04.1
+LTS with ext4 root and boot filesystems, a FAT ESP, 8 GiB RAM and a separate
+40 GiB target. It reached “Linux by DHH”, verified the root image and layers
+on the mounted ISO, returned once and rolled back. The [direct full install](evidence/2026-12-15-full-install.md)
+passed on a separate fresh 40 GiB VM disk and booted the installed system.
+
+### Historical 4.0.0 results
+
+The following rows passed on 2026-08-22 EDT (2026-08-23 UTC). Each guest
+used x86-64 Q35/SMM with KVM, a fresh qcow2 overlay and fresh OVMF variables.
 
 “Stage transaction” means signature verification, ISO parsing, managed-entry
 generation, complete GRUB regeneration, exact menu-ID validation, manual
@@ -33,47 +37,19 @@ rollback removed the managed state.
 | USB | Ubuntu 26.04 LTS plus a 64 MiB removable QEMU USB-storage disk | `SecureBoot=0`, `SetupMode=1` | Root-disk alias, mounted, non-empty, and active-swap targets rejected unchanged; empty target raw-write and independent host read-back PASS |
 | Official ISO (historical 4.0.0) | Unchanged signed Omarchy 4.0.0 ISO launched from the Ubuntu row with 9 GiB RAM | `SecureBoot=0`, `SetupMode=1` | Official greeter reached; live OS identified itself as Omarchy 4.0.0; staging filesystem released; one-shot return and rollback PASS |
 
-The historical official-ISO row is 4.0.0 copy-to-RAM evidence only. Newer
-streaming ISOs such as 4.6.1 use `copytoram=n` and retain the mounted boot
-medium (`/run/archiso/bootmnt` with `omarchy-root.sfs` and its checksum chain),
-so the updated `official` gate expects a separate 40 GiB install-target disk,
-an 8 GiB guest, the real “Linux by DHH” greeter, and
-`QEMU_OFFICIAL_STREAMING_MEDIUM:PASS` instead of the old source-release
-unmount check. That updated row is not represented by the historical 4.0.0
-report.
-
-The cloud-image source URLs and expected digests are pinned in
-[`test/qemu/matrix`](../test/qemu/matrix). Reproduce one row or the whole
-matrix as described in [TESTING.md](TESTING.md); each current run writes a
-private `matrix.tsv`, per-row `result.env`, and complete serial log.
-The sanitized clean-commit snapshot is recorded in
-[the 2026-08-22 evidence report](evidence/2026-08-22-qemu.md).
-A separate disposable-disk run of the official ISO repository's pinned
-interactive harness completed installation and booted the installed system on
-2026-08-23; see the
-[full-install evidence report](evidence/2026-08-23-full-install.md).
+The [2026-08-22 matrix](evidence/2026-08-22-qemu.md) and
+[2026-08-23 installation](evidence/2026-08-23-full-install.md) record the
+original 4.0.0 inputs. See [Testing](TESTING.md) for current reproduction steps.
 
 ## What these results do not prove
 
-The synthetic one-shot fixture is intentionally tiny and signed by an
-ephemeral test key accepted only by a disposable copy of the launcher. It
-isolates the one-shot GRUB state machine and return/rollback behavior. The
-separate historical official row proves that unchanged Omarchy 4.0.0 reached
-its greeter, released the staged host filesystem, and returned without
-installation. It does not by itself prove that a full Omarchy installation
-succeeds, and it does not claim the 4.6.1 streaming contract. The updated
-4.6.1 official row instead asserts the retained streaming boot medium and a
-separate install target; it must produce its own recorded result before any
-4.6.1 support claim is made.
+The synthetic fixture tests one-shot behavior with a disposable signing key.
+The 4.0.0 live test checked source release after copying to RAM. The 4.6.1
+test checked that the streaming medium remained mounted. Each release's
+full-install test booted the ISO directly in a different VM. Neither release
+has a continuous launcher-to-install run or physical machine validation.
 
-The separate historical full-install gate proves that the exact signed 4.0.0
-ISO completed the official repository's interactive install-only acceptance
-path on a fresh 40 GiB virtual disk and booted the installed Omarchy system. It
-ran the ISO directly through the upstream harness, not through this launcher's
-GRUB entry. Together the two tests are compositional evidence; they are not one
-continuous launcher-to-install run in the same VM.
-
-Therefore:
+The support limits remain unchanged.
 
 - Ubuntu 26.04, Debian 13, and AlmaLinux 10.2 are verified only for the exact
   layouts above.

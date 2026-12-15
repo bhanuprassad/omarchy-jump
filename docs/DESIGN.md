@@ -127,9 +127,11 @@ and Rocky XFS environment blocks are therefore safe rejections even though
 GRUB can read their configs.
 
 The loopback parser accepts the upstream grammar for both architectures. On
-x86-64 it accepts the top-level `set live_kernel=...` default, the SMBIOS-gated
-`linux-t2` override, and the `function live_initrd` branch pair; on aarch64 it
-accepts the generated literal kernel and initrd paths with no variable grammar.
+x86-64 it validates the default kernel and paired initrd plus the SMBIOS-gated
+`linux-t2` pair. GRUB staging selects the latter when the host DMI system
+vendor is `Apple Inc.` and the signed ISO defines the branch. This selection
+has fixture coverage only. The parser also accepts aarch64 literal paths
+for USB media. The x86-64 GRUB path refuses aarch64 images.
 It resolves only the exact `--id 'archlinux'` live entry, rejects duplicate,
 malformed, or unrelated entry forms, and checks that concrete kernel, initrd,
 `airootfs`, and `omarchy-root.sfs`/sibling checksum files exist and pass their
@@ -186,8 +188,9 @@ backing `/`, `/boot`, `/boot/efi`, `/home`, the repository, launcher state, and
 the staged ISO. Any relationship to the proposed target is a refusal. It
 records stable path, canonical device, serial, udev path, sysfs path, device
 number, and capacity; repeats the checks after the device-specific interactive
-prompt; locks an open block-device descriptor; then confirms the same identity
-again before writing.
+prompt, locks an open block-device descriptor, and repeats the safety and
+identity checks under the lock. The lock is advisory. Keep automounters
+and other disk tools away from the device throughout the write.
 
 Only after publisher-signature verification does it validate ISO-size
 alignment against the device's logical sector, physical sector, and ISO9660

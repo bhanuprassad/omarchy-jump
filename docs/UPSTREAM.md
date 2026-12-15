@@ -82,10 +82,9 @@ exact `archlinux` live entry, requires the mounted boot medium and an
 Its installer excludes the boot-medium disk from install targets, so no-USB
 streaming staging requires a separate eligible target disk. The launcher
 retains legacy 4.0.0-style copy-to-RAM injection only for older ISOs that lack
-the newer loopback arguments. The updated QEMU `official` and
-`upstream-install` gates pin 4.6.1 and the new upstream commit/harness hash;
-their execution produces new evidence rather than rewriting the 4.0.0 reports
-below.
+the newer loopback arguments. The [launcher run](evidence/2026-12-15-qemu.md) and
+[upstream installation](evidence/2026-12-15-full-install.md) passed in
+separate VMs on December 15, 2026.
 
 ## Submitted proposal outline
 

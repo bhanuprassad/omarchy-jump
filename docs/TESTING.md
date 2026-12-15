@@ -9,7 +9,10 @@ Install Bash, GnuPG, ShellCheck, shfmt, and xorriso, then run:
 ```
 
 The fast suite performs Bash parsing, ShellCheck, shfmt verification,
-`git diff --check`, and 191 unit assertions. The assertions cover option,
+`git diff --check`, and 192 unit assertions when user and mount namespaces
+are available. Restricted runners explicitly skip the isolated GRUB transaction
+and run 191 assertions. USB marker tests use a private caller-owned directory
+and run in both cases. The assertions cover option,
 URL, release-filename, and HTTPS validation; publisher-key pinning; x86-64 and
 aarch64 loopback parsing including SMBIOS `linux-t2` and `live_initrd`;
 malicious path, kernel-argument, storage-helper, and root-image-chain
@@ -40,7 +43,8 @@ silent TCG fallback. On an Ubuntu/Debian host, the needed tools are typically:
 
 ```bash
 sudo apt install \
-  curl gpg ovmf qemu-system-x86 qemu-utils rsync shellcheck shfmt xorriso
+  curl gpg ovmf qemu-system-x86 qemu-utils rsync shellcheck shfmt xorriso \
+  imagemagick socat tesseract-ocr tesseract-ocr-eng jq openssh-client openssl
 test -r /dev/kvm -a -w /dev/kvm
 ```
 
@@ -112,8 +116,8 @@ may contain host-specific paths. Publish a sanitized serial log, `matrix.tsv`,
 and `result.env` only after reviewing them for usernames, cache paths, disk
 serials, firmware identifiers, and credentials.
 
-The repository's current example of a sanitized, commit-bound summary is
-[the 2026-08-22 evidence report](evidence/2026-08-22-qemu.md).
+See the sanitized [4.6.1 live boot](evidence/2026-12-15-qemu.md) and
+[full installation](evidence/2026-12-15-full-install.md) reports.
 
 ## What each row proves
 
@@ -167,13 +171,16 @@ The `official` row uses the unchanged signed Omarchy 4.6.1 ISO and gives the
 guest a separate 40 GiB virtio install-target disk; that target is required so
 the launcher's streaming-mode guard can prove the host staging disk is not the
 only eligible install target. An 8 GiB Ubuntu guest stages it through the
-production launcher, then the driver follows the official ISO repository's
-QMP screendump/OCR pattern. It waits for the real “Linux by DHH” greeter,
+production launcher. After the provisioned Ubuntu service starts, the driver
+ejects the cloud-init seed and checks the empty tray via QMP so Omarchy
+cannot replay Ubuntu's setup and reboot. The driver follows the official
+ISO repository's QMP screendump/OCR pattern. It waits for the real “Linux by DHH” greeter,
 captures it, and switches to a live TTY without pressing Return at the
 installer. From that TTY it records `/etc/os-release` and `/proc/cmdline` and
 proves the streaming boot medium remains mounted at `/run/archiso/bootmnt` as
-iso9660 with `arch/x86_64/omarchy-root.sfs` and its `.sha256`, `copytoram=n`,
-and `initramfs_options=size=90%`, emitting
+iso9660 with `arch/x86_64/omarchy-root.sfs` and its `.sha256`. It verifies the full manifest with
+`sha256sum -c` from the mounted medium and checks for the exact kernel
+arguments `copytoram=n` and `initramfs_options=size=90%` before emitting
 `QEMU_OFFICIAL_STREAMING_MEDIUM:PASS`. It then reboots. The host must return
 once, show an empty one-shot value, rollback, and power off. Screenshots are
 evidence of live boot, not a substitute for the serial streaming-medium,

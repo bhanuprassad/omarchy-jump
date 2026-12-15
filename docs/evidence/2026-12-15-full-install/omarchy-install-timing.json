@@ -1,0 +1,90 @@
+{
+  "started_at": 1797374820.143071,
+  "target": "/mnt",
+  "total_phases": 9,
+  "current_index": 8,
+  "current_phase": "Installation complete",
+  "phases": [
+    {
+      "name": "Preparing live environment",
+      "status": "ok",
+      "elapsed": 0.05210584499999982
+    },
+    {
+      "name": "Preparing install target",
+      "status": "ok",
+      "elapsed": 0.0985122419999982
+    },
+    {
+      "name": "Installing Arch + Omarchy",
+      "status": "ok",
+      "elapsed": 13.922568894000001,
+      "steps": [
+        {
+          "name": "Partition and format",
+          "elapsed": 0.3514906699999969
+        },
+        {
+          "name": "Write root image",
+          "elapsed": 11.823865100999996
+        },
+        {
+          "name": "Install packages",
+          "elapsed": 0.02994009100000028
+        },
+        {
+          "name": "Create user",
+          "elapsed": 1.2943058469999897
+        }
+      ]
+    },
+    {
+      "name": "Configuring system",
+      "status": "ok",
+      "elapsed": 0.9979169920000004
+    },
+    {
+      "name": "Finalizing boot and user",
+      "status": "ok",
+      "elapsed": 2.0852965659999967,
+      "steps": [
+        {
+          "name": "Finalize boot",
+          "elapsed": 2.0819398139999947,
+          "parallel": true
+        },
+        {
+          "name": "Provision user",
+          "elapsed": 0.8596431709999877,
+          "parallel": true
+        }
+      ]
+    },
+    {
+      "name": "Configuring login",
+      "status": "ok",
+      "elapsed": 0.007232556999994699
+    },
+    {
+      "name": "Configuring DNS resolver",
+      "status": "ok",
+      "elapsed": 7.191499999237294e-05
+    },
+    {
+      "name": "Validating boot setup",
+      "status": "ok",
+      "elapsed": 0.13266927399999418
+    },
+    {
+      "name": "Creating factory snapshot",
+      "status": "ok",
+      "elapsed": 0.07097011599999803
+    }
+  ],
+  "live_boot_seconds": 4.03,
+  "phase_started_at": 1797374837.4411063,
+  "duration": 17.369226958,
+  "finished_at": 1797374837.5122979,
+  "installed_packages": 895,
+  "expected_packages": 895
+}
