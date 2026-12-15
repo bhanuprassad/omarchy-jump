@@ -395,9 +395,10 @@ if [[ "$expectation" == "oneshot-pass" ]]; then
   grep -Fq 'QEMU_ONESHOT_RETURN:PASS' "$serial_log"
 fi
 if [[ "$expectation" == "official-oneshot-pass" ]]; then
-  grep -Fq 'QEMU_OFFICIAL_LIVE_BOOTED' "$serial_log"
+  [[ "$(grep -Fc 'QEMU_OFFICIAL_LIVE_BOOTED' "$serial_log")" == 1 ]]
+  grep -Fq 'omarchy-root.sfs: OK' "$serial_log"
   grep -Fq 'QEMU_OFFICIAL_STREAMING_MEDIUM:PASS' "$serial_log"
-  grep -Fq 'QEMU_OFFICIAL_RETURN:PASS' "$serial_log"
+  [[ "$(grep -Fc 'QEMU_OFFICIAL_RETURN:PASS' "$serial_log")" == 1 ]]
   test -s "$result_dir/official-live-greeter.png"
   test -s "$result_dir/official-live-shell.png"
 fi

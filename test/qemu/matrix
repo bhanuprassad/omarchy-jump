@@ -282,8 +282,8 @@ xorriso -as mkisofs -quiet -R -J -V OMARCHY_PAYLOAD -o "$payload_iso" "$payload_
 
 if selected ubuntu "$@"; then
   test_row ubuntu ubuntu \
-    https://cloud-images.ubuntu.com/releases/resolute/release-20260731/ubuntu-26.04-server-cloudimg-amd64.img \
-    sha256 9dc7c5363c0146a08ba0c9aa834d82c2c6dfbb1c471ad9a2f0aba1189e21be05 pass
+    https://cloud-images.ubuntu.com/releases/resolute/release-20261212/ubuntu-26.04-server-cloudimg-amd64.img \
+    sha256 3deac6366b7ab3a2f0c60e96292362ec707ea245c8a5d3cbdff02f5afaa6f1c0 pass
 fi
 if selected debian "$@"; then
   test_row debian debian \
@@ -307,26 +307,26 @@ if selected rocky "$@"; then
 fi
 if selected secureboot "$@"; then
   test_row secureboot ubuntu \
-    https://cloud-images.ubuntu.com/releases/resolute/release-20260731/ubuntu-26.04-server-cloudimg-amd64.img \
-    sha256 9dc7c5363c0146a08ba0c9aa834d82c2c6dfbb1c471ad9a2f0aba1189e21be05 \
+    https://cloud-images.ubuntu.com/releases/resolute/release-20261212/ubuntu-26.04-server-cloudimg-amd64.img \
+    sha256 3deac6366b7ab3a2f0c60e96292362ec707ea245c8a5d3cbdff02f5afaa6f1c0 \
     secureboot-reject /usr/share/OVMF/OVMF_CODE_4M.secboot.fd \
     /usr/share/OVMF/OVMF_VARS_4M.ms.fd
 fi
 if selected usb "$@"; then
   test_row usb ubuntu \
-    https://cloud-images.ubuntu.com/releases/resolute/release-20260731/ubuntu-26.04-server-cloudimg-amd64.img \
-    sha256 9dc7c5363c0146a08ba0c9aa834d82c2c6dfbb1c471ad9a2f0aba1189e21be05 usb-pass
+    https://cloud-images.ubuntu.com/releases/resolute/release-20261212/ubuntu-26.04-server-cloudimg-amd64.img \
+    sha256 3deac6366b7ab3a2f0c60e96292362ec707ea245c8a5d3cbdff02f5afaa6f1c0 usb-pass
 fi
 if selected oneshot "$@"; then
   test_row oneshot ubuntu \
-    https://cloud-images.ubuntu.com/releases/resolute/release-20260731/ubuntu-26.04-server-cloudimg-amd64.img \
-    sha256 9dc7c5363c0146a08ba0c9aa834d82c2c6dfbb1c471ad9a2f0aba1189e21be05 oneshot-pass
+    https://cloud-images.ubuntu.com/releases/resolute/release-20261212/ubuntu-26.04-server-cloudimg-amd64.img \
+    sha256 3deac6366b7ab3a2f0c60e96292362ec707ea245c8a5d3cbdff02f5afaa6f1c0 oneshot-pass
 fi
 if selected official "$@"; then
   if official_source_dir="$(prepare_official_source)"; then
     test_row official ubuntu \
-      https://cloud-images.ubuntu.com/releases/resolute/release-20260731/ubuntu-26.04-server-cloudimg-amd64.img \
-      sha256 9dc7c5363c0146a08ba0c9aa834d82c2c6dfbb1c471ad9a2f0aba1189e21be05 \
+      https://cloud-images.ubuntu.com/releases/resolute/release-20261212/ubuntu-26.04-server-cloudimg-amd64.img \
+      sha256 3deac6366b7ab3a2f0c60e96292362ec707ea245c8a5d3cbdff02f5afaa6f1c0 \
       official-oneshot-pass '' '' "$official_source_dir"
   else
     printf 'official release acquisition or verification failed; continuing matrix\n' >&2

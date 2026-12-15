@@ -59,22 +59,6 @@ assert_failure() {
   pass
 }
 
-assert_root_ns_success() {
-  local description="$1"
-  local script="$2"
-  shift 2
-
-  assert_success "$description" unshare -r bash -c "$script" _ "$repo_root/omarchy-jump.sh" "$@"
-}
-
-assert_root_ns_failure() {
-  local description="$1"
-  local script="$2"
-  shift 2
-
-  assert_failure "$description" unshare -r bash -c "$script" _ "$repo_root/omarchy-jump.sh" "$@"
-}
-
 user_mount_namespace_available() {
   unshare -rm bash -c '
     mount -t tmpfs tmpfs /boot 2>/dev/null || exit 1
@@ -330,6 +314,7 @@ test_loopback_parser() {
     [[ $ISO_COPYTORAM == n ]]
     [[ $ISO_INITRAMFS_OPTIONS == "size=90%" ]]
     [[ $ISO_ARCH == x86_64 ]]
+    select_host_kernel "QEMU"
     [[ $ISO_LIVE_KERNEL == linux-omarchy ]]
     [[ $ISO_T2_KERNEL == linux-t2 ]]
     [[ $ISO_HAS_T2_BRANCH == 1 ]]
@@ -337,6 +322,9 @@ test_loopback_parser() {
     [[ ${INITRD_PATHS[0]} == /arch/boot/x86_64/initramfs-linux-omarchy.img ]]
     [[ $ISO_T2_KERNEL_PATH == /arch/boot/x86_64/vmlinuz-linux-t2 ]]
     [[ ${ISO_T2_INITRD_PATHS[0]} == /arch/boot/x86_64/initramfs-linux-t2.img ]]
+    select_host_kernel "Apple Inc."
+    [[ $KERNEL_PATH == "$ISO_T2_KERNEL_PATH" ]]
+    [[ ${INITRD_PATHS[0]} == "${ISO_T2_INITRD_PATHS[0]}" ]]
     [[ $ISO_ROOT_IMAGE_PATH == /arch/x86_64/omarchy-root.sfs ]]
     [[ $ISO_ROOT_CHECKSUM_PATH == /arch/x86_64/omarchy-root.sfs.sha256 ]]
     [[ $ISO_AIROOTFS_SHA512_PATH == /arch/x86_64/airootfs.sha512 ]]
@@ -347,6 +335,12 @@ test_loopback_parser() {
 
   fixture_root="$(mktemp -d)"
   make_aarch64_streaming_tree "$fixture_root"
+  assert_failure "x86 GRUB refuses an aarch64 ISO" bash -c '
+    source "$1"
+    ISO_MOUNT="$2"
+    parse_loopback_config
+    select_host_kernel "QEMU"
+  ' _ "$repo_root/omarchy-jump.sh" "$fixture_root"
   assert_success "aarch64 literal kernel and initrd streaming loopback" bash -c '
     set -euo pipefail
     source "$1"
@@ -738,6 +732,7 @@ test_grub_transaction_and_rollback() {
   local tools=""
 
   if ! user_mount_namespace_available; then
+    printf 'SKIP: isolated GRUB transaction requires user and mount namespaces\n' >&2
     return 0
   fi
 
@@ -877,7 +872,6 @@ test_grub_transaction_and_rollback() {
 
 test_usb_alignment_and_partial_ownership() {
   local work=""
-  local marker=""
   local iso=""
   local state=""
 
@@ -887,8 +881,6 @@ test_usb_alignment_and_partial_ownership() {
   mkdir -p "$state"
   chmod 0700 "$state"
   printf '0123456789abcdef0123456789abcdef' >"$iso"
-  marker="$state/usb-partial"
-  # shellcheck disable=SC2034 # The marker path documents the fixture layout.
 
   assert_success "USB alignment accepts 512 and 2048 aligned media" bash -c '
     source "$1"
@@ -956,82 +948,82 @@ test_usb_alignment_and_partial_ownership() {
     [[ "$actual" == "$device" ]]
   ' _ "$repo_root/omarchy-jump.sh" /dev/loop0
 
-  assert_root_ns_failure "unsafe partial marker mode is refused" '
+  assert_failure "unsafe partial marker mode is refused" bash -c '
     source "$1"
     state=$2
     marker="$state/usb-partial"
     printf "version=1\nidentity=/dev/x|\niso_sha256=%064d\niso_bytes=32\noriginal_prefix_sha256=%064d\n" 0 0 >"$marker"
     chmod 0644 "$marker"
-    USB_PARTIAL_MARKER_OVERRIDE="$marker"
+    STATE_DIR="$state"
     load_usb_partial_marker
-  ' "$state"
-  assert_root_ns_success "valid partial marker is loaded" '
+  ' _ "$repo_root/omarchy-jump.sh" "$state"
+  assert_success "valid partial marker is loaded" bash -c '
     source "$1"
     state=$2
     marker="$state/usb-partial"
     printf "version=1\nidentity=/dev/x|\niso_sha256=%064d\niso_bytes=32\noriginal_prefix_sha256=%064d\n" 0 0 >"$marker"
     chmod 0600 "$marker"
-    USB_PARTIAL_MARKER_OVERRIDE="$marker"
+    STATE_DIR="$state"
     load_usb_partial_marker
     [[ $USB_PARTIAL_MARKER_PRESENT == 1 ]]
     [[ $USB_PARTIAL_MARKER_IDENTITY == "/dev/x|" ]]
     [[ $USB_PARTIAL_MARKER_ISO_BYTES == 32 ]]
-  ' "$state"
-  assert_root_ns_failure "partial marker with duplicate key is refused" '
+  ' _ "$repo_root/omarchy-jump.sh" "$state"
+  assert_failure "partial marker with duplicate key is refused" bash -c '
     source "$1"
     state=$2
     marker="$state/usb-partial"
     printf "version=1\nversion=1\nidentity=/dev/x|\niso_sha256=%064d\niso_bytes=32\noriginal_prefix_sha256=%064d\n" 0 0 >"$marker"
     chmod 0600 "$marker"
-    USB_PARTIAL_MARKER_OVERRIDE="$marker"
+    STATE_DIR="$state"
     load_usb_partial_marker
-  ' "$state"
-  assert_root_ns_failure "partial marker with unknown key is refused" '
+  ' _ "$repo_root/omarchy-jump.sh" "$state"
+  assert_failure "partial marker with unknown key is refused" bash -c '
     source "$1"
     state=$2
     marker="$state/usb-partial"
     printf "version=1\nidentity=/dev/x|\niso_sha256=%064d\niso_bytes=32\noriginal_prefix_sha256=%064d\nunknown=x\n" 0 0 >"$marker"
     chmod 0600 "$marker"
-    USB_PARTIAL_MARKER_OVERRIDE="$marker"
+    STATE_DIR="$state"
     load_usb_partial_marker
-  ' "$state"
-  assert_root_ns_failure "partial marker naming another ISO is refused" '
+  ' _ "$repo_root/omarchy-jump.sh" "$state"
+  assert_failure "partial marker naming another ISO is refused" bash -c '
     source "$1"
     state=$2
     marker="$state/usb-partial"
     printf "version=1\nidentity=/dev/disk/by-id/usb-X|/dev/sdz|\niso_sha256=%064d\niso_bytes=32\noriginal_prefix_sha256=%064d\n" 0 0 >"$marker"
     chmod 0600 "$marker"
-    USB_PARTIAL_MARKER_OVERRIDE="$marker"
+    STATE_DIR="$state"
     STAGED_ISO="$3"
     ISO_SHA256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
     USB_DEVICE=/dev/disk/by-id/usb-X
     check_usb_partial_ownership
-  ' "$state" "$iso"
-  assert_root_ns_failure "partial marker naming another device is refused" '
+  ' _ "$repo_root/omarchy-jump.sh" "$state" "$iso"
+  assert_failure "partial marker naming another device is refused" bash -c '
     source "$1"
     state=$2
     marker="$state/usb-partial"
-    printf "version=1\nidentity=/dev/disk/by-id/usb-OTHER|/dev/sdz|\niso_sha256=%064d\niso_bytes=32\noriginal_prefix_sha256=%064d\n" "$(sha256sum "$3" | awk "{print \$1}")" 0 >"$marker"
+    printf "version=1\nidentity=/dev/disk/by-id/usb-OTHER|/dev/sdz|\niso_sha256=%s\niso_bytes=32\noriginal_prefix_sha256=%064d\n" "$(sha256sum "$3" | awk "{print \$1}")" 0 >"$marker"
     chmod 0600 "$marker"
-    USB_PARTIAL_MARKER_OVERRIDE="$marker"
+    STATE_DIR="$state"
     STAGED_ISO="$3"
     ISO_SHA256="$(sha256sum "$3" | awk "{print \$1}")"
     USB_DEVICE=/dev/disk/by-id/usb-X
     check_usb_partial_ownership
-  ' "$state" "$iso"
-  assert_root_ns_success "partial marker for this ISO and device enables owned recovery" '
+  ' _ "$repo_root/omarchy-jump.sh" "$state" "$iso"
+  assert_success "partial marker for this ISO and device enables owned recovery" bash -c '
     source "$1"
     state=$2
     marker="$state/usb-partial"
     printf "version=1\nidentity=/dev/disk/by-id/usb-X|/dev/sdz|\niso_sha256=%s\niso_bytes=32\noriginal_prefix_sha256=%064d\n" "$(sha256sum "$3" | awk "{print \$1}")" 0 >"$marker"
     chmod 0600 "$marker"
-    USB_PARTIAL_MARKER_OVERRIDE="$marker"
+    STATE_DIR="$state"
     STAGED_ISO="$3"
     ISO_SHA256="$(sha256sum "$3" | awk "{print \$1}")"
     USB_DEVICE=/dev/disk/by-id/usb-X
     check_usb_partial_ownership
     [[ $USB_OWNED_PARTIAL_RECOVERY == 1 ]]
-  ' "$state" "$iso"
+  ' _ "$repo_root/omarchy-jump.sh" "$state" "$iso"
 
   rm -rf -- "$work"
 }

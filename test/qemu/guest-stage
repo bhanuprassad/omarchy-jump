@@ -375,7 +375,7 @@ if [[ "$expectation" == "oneshot-pass" ]]; then
   boot_work=/root/omarchy-jump-boot-fixture
   boot_tree="$boot_work/tree"
   initramfs_tree="$boot_work/initramfs"
-  boot_iso="$boot_work/omarchy-boot-test.iso"
+  boot_iso="$boot_work/omarchy-test-x86_64-fast-rc.iso"
   boot_signature="$boot_iso.sig"
   test_gnupg="$boot_work/gnupg"
   rm -rf -- "$boot_work"

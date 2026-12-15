@@ -378,7 +378,7 @@ cleanup() {
   fi
 
   if ((USB_WRITE_STARTED == 1 && USB_WRITE_COMPLETE == 0)); then
-    warn "the USB write did not complete; the selected USB may be partially overwritten. Rerunning the same --usb command can recover this owned partial write (${USB_PARTIAL_MARKER_PATH:-marker unavailable}); otherwise reflash it before use"
+    warn "the USB write did not complete; the selected USB may be partially overwritten. Rerunning the same --usb command may restart this write if the device still passes recovery checks (${USB_PARTIAL_MARKER_PATH:-marker unavailable}); otherwise reflash it before use"
   fi
 
   if [[ -n "$ISO_MOUNT" ]] && mountpoint -q -- "$ISO_MOUNT" 2>/dev/null; then
@@ -2645,10 +2645,26 @@ parse_loopback_config() {
 
   validate_root_image_chain "$basedir" "$arch"
 }
+
+select_host_kernel() {
+  local vendor="$1"
+
+  [[ "$ISO_ARCH" == x86_64 ]] ||
+    die "cannot boot a $ISO_ARCH ISO through x86-64 GRUB; choose the x86 release"
+  if ((ISO_HAS_T2_BRANCH == 1)) && [[ "$vendor" == "Apple Inc." ]]; then
+    KERNEL_PATH="$ISO_T2_KERNEL_PATH"
+    INITRD_PATHS=("${ISO_T2_INITRD_PATHS[@]}")
+    ISO_LIVE_KERNEL="$ISO_T2_KERNEL"
+  fi
+}
+
 inspect_signed_iso() {
   ISO_MOUNT="$(mktemp -d "$STATE_DIR/iso-mount.XXXXXX")"
   mount -o loop,ro,nodev,nosuid,noexec -- "$STAGED_ISO" "$ISO_MOUNT"
   parse_loopback_config
+  if ((USB_MODE == 0)); then
+    select_host_kernel "$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true)"
+  fi
   log "release   ${ISO_RELEASE_NAME:-$(basename -- "$STAGED_ISO")}"
   log "ISO mode  $ISO_BOOT_MODE (arch=$ISO_ARCH, kernel branch=${ISO_LIVE_KERNEL:-literal})"
   log "live      $KERNEL_PATH + ${INITRD_PATHS[*]} (branches: ${ISO_KERNEL_BRANCHES[*]})"
@@ -2968,7 +2984,7 @@ validate_usb_alignment() {
 }
 
 load_usb_partial_marker() {
-  local marker="${USB_PARTIAL_MARKER_OVERRIDE:-$(usb_partial_marker_file)}"
+  local marker=""
   local key=""
   local value=""
   local seen_version=0
@@ -2977,6 +2993,7 @@ load_usb_partial_marker() {
   local seen_iso_bytes=0
   local seen_prefix=0
 
+  marker="$(usb_partial_marker_file)"
   USB_PARTIAL_MARKER_PRESENT=0
   USB_PARTIAL_MARKER_IDENTITY=""
   USB_PARTIAL_MARKER_ISO_SHA256=""
@@ -2985,7 +3002,8 @@ load_usb_partial_marker() {
   [[ -e "$marker" || -L "$marker" ]] || return 0
   [[ -f "$marker" && ! -L "$marker" ]] ||
     die "USB partial-write marker must be a regular non-symlink file: $marker"
-  [[ "$(stat -c '%u:%a' -- "$marker")" == "0:600" ]] ||
+  # main requires EUID 0. Sourced tests use a private, caller-owned state directory.
+  [[ "$(stat -c '%u:%a' -- "$marker")" == "$EUID:600" ]] ||
     die "USB partial-write marker must be root-owned mode 0600: $marker"
   while IFS='=' read -r key value; do
     [[ -n "$key" && -n "$value" ]] ||
@@ -3062,7 +3080,7 @@ write_usb_partial_marker() {
 remove_usb_partial_marker() {
   local marker=""
 
-  marker="${USB_PARTIAL_MARKER_OVERRIDE:-$(usb_partial_marker_file)}"
+  marker="$(usb_partial_marker_file)"
   [[ -e "$marker" || -L "$marker" ]] || {
     USB_PARTIAL_MARKER_PATH=""
     return 0
@@ -3076,11 +3094,7 @@ remove_usb_partial_marker() {
 }
 
 check_usb_partial_ownership() {
-  local device=""
   local iso_bytes=""
-  local prefix_bytes=""
-  local current_prefix_sha256=""
-  local iso_prefix_sha256=""
 
   USB_OWNED_PARTIAL_RECOVERY=0
   load_usb_partial_marker
@@ -3199,6 +3213,8 @@ write_usb_media() {
 
   exec {USB_LOCK_FD}<>"$device"
   flock -n "$USB_LOCK_FD" || die "USB device is busy: $device"
+  verify_usb_device "$USB_DEVICE" "$require_empty"
+  [[ "$VERIFIED_USB_DEVICE" == "$device" ]] || die "USB device changed while acquiring the write lock"
   fd_path="/proc/self/fd/$USB_LOCK_FD"
   fd_device_number="$(stat -Lc '%t:%T' -- "$fd_path")" || die "could not identify locked USB descriptor"
   selected_device_number="$(stat -c '%t:%T' -- "$device")" || die "could not re-identify selected USB device"
