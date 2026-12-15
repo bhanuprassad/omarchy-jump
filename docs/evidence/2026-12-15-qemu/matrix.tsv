@@ -1,0 +1,6 @@
+row	guest	expectation	status	result
+ubuntu	ubuntu	pass	PASS	ubuntu.env
+secureboot	ubuntu	secureboot-reject	PASS	secureboot.env
+usb	ubuntu	usb-pass	PASS	usb.env
+oneshot	ubuntu	oneshot-pass	PASS	oneshot.env
+official	ubuntu	official-oneshot-pass	PASS	official.env

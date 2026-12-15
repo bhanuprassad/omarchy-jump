@@ -7,21 +7,21 @@ set -Eeuo pipefail
 export LC_ALL=C
 umask 077
 
-readonly UPSTREAM_COMMIT="0c1333837f73835ee34c9310b94bb38c0a2250c7"
-readonly UPSTREAM_HARNESS_SHA256="fbc236a674464743c6ff8e4cc53be932dc36a16c9fcb159932006e9d7452439c"
-readonly OFFICIAL_ISO_SHA256="9224fab3720560f771969a99a499e5f7e0f8e2d6a0681d872d52f05fb5003da4"
-readonly OFFICIAL_SIGNATURE_SHA256="05a2765f7ec223473e1390c608ea1fa771fdabf9f90287fe5b448d7c32ceb727"
+readonly UPSTREAM_COMMIT="852c7d27ca675006745ccf584aa25c327e628926"
+readonly UPSTREAM_HARNESS_SHA256="ec2d9286e37c461ebaa8db8e5fc35e672d33e5b92c781afd8c3f1743b8e791a3"
+readonly OFFICIAL_ISO_SHA256="9421056d1963885737e2748ccd8e4c64776a04c335588c8dd70c97b621d4a594"
+readonly OFFICIAL_SIGNATURE_SHA256="91564e2e57ea2ff8adba7b3e0c37cff2ef963406c0237a98d0df7711ff374fae"
 readonly OFFICIAL_FINGERPRINT="40DFB630FF42BCFFB047046CF0134EE680CAC571"
 readonly OVMF_CODE="/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"
 readonly OVMF_VARS="/usr/share/OVMF/OVMF_VARS_4M.fd"
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
-iso="${OMARCHY_OFFICIAL_ISO:-/tmp/omarchy-4.0.0.iso}"
+iso="${OMARCHY_OFFICIAL_ISO:-/tmp/omarchy-4.6.1-x86.iso}"
 signature="${OMARCHY_OFFICIAL_SIGNATURE:-${iso}.sig}"
-upstream_checkout="${OMARCHY_ISO_CHECKOUT:-/tmp/omarchy-iso-quattro}"
+upstream_checkout="${OMARCHY_ISO_CHECKOUT:-/tmp/omarchy-iso-full}"
 result_root="${OMARCHY_QEMU_RESULTS:-$repo_root/test-runs/upstream-install-$(date +%Y%m%d-%H%M%S)}"
 ssh_port="${OMARCHY_INSTALL_SSH_PORT:-24222}"
-memory_mb="${OMARCHY_INSTALL_MEMORY_MB:-9216}"
+memory_mb="${OMARCHY_INSTALL_MEMORY_MB:-8192}"
 install_timeout="${OMARCHY_INSTALL_TIMEOUT_SECONDS:-3000}"
 http_port=0
 started_at="$(date --iso-8601=seconds)"
@@ -246,7 +246,16 @@ harness_status=${PIPESTATUS[0]}
 set -e
 ((harness_status == 0)) || exit "$harness_status"
 
-base_directory="$upstream_copy/test-runs/$(basename "$iso" .iso)"
+mapfile -t base_directories < <(find "$upstream_copy/test-runs" -mindepth 1 -maxdepth 1 -type d -print)
+((${#base_directories[@]} == 1)) || {
+  printf 'official harness did not create exactly one base directory\n' >&2
+  exit 1
+}
+base_directory="${base_directories[0]}"
+[[ ! -L "$base_directory" && -d "$base_directory" ]] || {
+  printf 'official harness base directory is unsafe: %s\n' "$base_directory" >&2
+  exit 1
+}
 base_disk="$base_directory/base.qcow2"
 base_ovmf="$base_directory/OVMF_VARS.4m.fd"
 mapfile -t run_directories < <(find "$base_directory/runs" -mindepth 1 -maxdepth 1 -type d -print)

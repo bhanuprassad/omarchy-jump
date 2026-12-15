@@ -36,16 +36,21 @@ The no-USB path is deliberately ordered:
 5. Refuse an unrelated active one-shot or unsafe persistent default.
 6. Download or bounded-copy the ISO/signature into root-owned staging storage.
 7. Verify the detached publisher signature and calculate SHA-256.
-8. Mount read-only and validate the official loopback contract and referenced
-   kernel, initramfs, and live-root image.
-9. Calculate the release-specific RAM threshold.
+8. Mount read-only and validate the exact `archlinux` loopback entry, its
+   concrete kernel/initramfs paths, and the `airootfs` plus optional
+   `omarchy-root.sfs`/checksum chain.
+9. Calculate the mode-appropriate RAM threshold: copy-to-RAM for legacy ISOs or
+   the streaming `copytoram=n` floor for newer ISOs.
 10. Probe the staging filesystem, unique UUID, partition map, abstraction,
     mount root, and Btrfs subvolume.
-11. Render and syntax-check a menu entry in private temporary files.
-12. Atomically install the managed generator, regenerate GRUB transactionally,
-    and validate exactly one stable menu ID.
-13. Ask for the destructive-installer confirmation.
-14. Arm `next_entry`, read back the exact value, sync it, and request reboot.
+11. For streaming ISOs, resolve the whole disk backing the staged ISO and prove
+    that at least one other eligible install target disk is attached.
+12. Render and syntax-check a menu entry in private temporary files.
+13. Snapshot the prior manifest, atomically install the managed generator,
+    regenerate GRUB transactionally, validate exactly one stable menu ID, and
+    commit the manifest.
+14. Ask for the destructive-installer confirmation.
+15. Arm `next_entry`, read back the exact value, sync it, and request reboot.
 
 If the reboot request fails or the process exits after arming but before reboot
 is accepted, cleanup clears only this launcher's one-shot and verifies that it
@@ -75,12 +80,25 @@ The project owns `/etc/grub.d/40_omarchy` only when it bears the exact managed
 marker or matches the narrowly defined legacy generator created by version
 0.1. A symlink, extra entry, or unrelated content causes a refusal.
 
-Before replacement or deletion, the generator and canonical GRUB config are
-copied into the root-owned transaction area and synced. If regeneration,
-syntax checking, syncing, or exact-entry validation fails, the prior generator
-and config are restored and GRUB is regenerated again. A root-owned manifest
-records the exact config/environment binding needed for later rollback. The
-launcher never writes a Fedora/RHEL vendor EFI stub or invents a config path.
+Before replacement or deletion, the generator, canonical GRUB config, and any
+existing manifest are copied into the root-owned transaction area and synced.
+If regeneration, syntax checking, syncing, or exact-entry validation fails, the
+prior generator and config are restored and GRUB is regenerated again; cleanup
+restores the previous manifest (or removes a first-run manifest) so a failed
+transaction cannot redirect rollback. A root-owned manifest records the exact
+config/environment binding needed for later rollback. The launcher never writes
+a Fedora/RHEL vendor EFI stub or invents a config path.
+
+The transaction is rerunnable. Staging after a completed `--no-reboot` replaces
+only an owned generator and one exact managed menu ID; it recovers a stale
+strictly-owned live entry whose generator is absent only when the manifest
+validates and names the same active config and environment. Rollback is
+likewise rerunnable, clears only this launcher's `next_entry`, and can remove a
+stale managed live entry under the same manifest proof. Rerunning either path
+never removes unrelated generators, live entries, or one-shots. Stale private
+temporary files are cleaned after the lock is acquired only when they are
+regular files or safe directories owned by root/the current UID and match the
+exact `mktemp` suffix patterns.
 
 Rollback does not blindly unset `next_entry`: it reads the active environment
 and removes the variable only if its value is exactly `omarchy-jump`. A
@@ -108,11 +126,36 @@ Omarchy initramfs cannot activate the host's LVM/LUKS/RAID stack. Separately,
 and Rocky XFS environment blocks are therefore safe rejections even though
 GRUB can read their configs.
 
-The no-USB entry adds `copytoram=y` so the ISO's live root can release its
-backing storage before installation. Required physical RAM is the signed ISO's
-largest live-root image plus 2 GiB, and installed RAM must be strictly greater
-than that computed threshold. Swap or a USB block device cannot safely satisfy
-this initramfs contract.
+The loopback parser accepts the upstream grammar for both architectures. On
+x86-64 it validates the default kernel and paired initrd plus the SMBIOS-gated
+`linux-t2` pair. GRUB staging selects the latter when the host DMI system
+vendor is `Apple Inc.` and the signed ISO defines the branch. This selection
+has fixture coverage only. The parser also accepts aarch64 literal paths
+for USB media. The x86-64 GRUB path refuses aarch64 images.
+It resolves only the exact `--id 'archlinux'` live entry, rejects duplicate,
+malformed, or unrelated entry forms, and checks that concrete kernel, initrd,
+`airootfs`, and `omarchy-root.sfs`/sibling checksum files exist and pass their
+declared hashes. `archisobasedir=arch`, `img_dev=UUID=${archiso_img_dev_uuid}`,
+and `img_loop="${iso_path}"` are required exactly once; unexpected or
+conflicting `copytoram`/`initramfs_options` values fail closed.
+
+Boot mode is derived from the signed ISO, never forced by the launcher. Legacy
+4.0.0-style ISOs lacking `copytoram` and `initramfs_options` receive
+`copytoram=y` so the live root can release its backing storage before
+installation; their required RAM is the signed ISO's live-root image plus
+2 GiB, and installed RAM must be strictly greater than that threshold. Newer
+ISOs that pin `copytoram=n` and `initramfs_options=size=90%` retain those
+upstream values, because the installer's root-image verification and install
+stages require `/run/archiso/bootmnt` to remain mounted. Streaming mode requires
+at least 2048 MiB total RAM and 1536 MiB available rather than the legacy
+copy-to-RAM threshold. Swap or a USB block device cannot safely substitute for
+either contract.
+
+In streaming mode the official installer excludes the disk that holds the boot
+medium from install targets. When staging from an internal host disk, that disk
+is therefore ineligible after reboot. The launcher requires a distinct eligible
+target disk and fails closed with a warning if the staging disk would be the
+only candidate; `--usb` supplies a separate boot medium instead.
 
 ## Secure Boot boundary
 
@@ -145,14 +188,26 @@ backing `/`, `/boot`, `/boot/efi`, `/home`, the repository, launcher state, and
 the staged ISO. Any relationship to the proposed target is a refusal. It
 records stable path, canonical device, serial, udev path, sysfs path, device
 number, and capacity; repeats the checks after the device-specific interactive
-prompt; locks an open block-device descriptor; then confirms the same identity
-again before writing.
+prompt, locks an open block-device descriptor, and repeats the safety and
+identity checks under the lock. The lock is advisory. Keep automounters
+and other disk tools away from the device throughout the write.
 
-Only after publisher-signature verification does it raw-write to that pinned
-descriptor, flush device buffers, and read back exactly the ISO-sized region
-for SHA-256 comparison. The empty-media precondition is a selection guard;
-unrecognized bytes in the written region are still destroyed and failed writes
-have no rollback.
+Only after publisher-signature verification does it validate ISO-size
+alignment against the device's logical sector, physical sector, and ISO9660
+sector sizes, then raw-write to that pinned descriptor, flush device buffers,
+and read back exactly the ISO-sized region for SHA-256 comparison. The
+empty-media precondition is a selection guard; unrecognized bytes in the
+written region are still destroyed and an unrelated failed write has no
+rollback.
+
+Before the raw write the launcher publishes a root-owned mode-0600 partial-write
+marker recording the device identity, ISO SHA-256 and size, and original media
+prefix hash. The marker is removed only after successful read-back. A rerun with
+the exact same verified ISO and device may recover that owned partial write,
+but only when the media has no partitions or filesystems except allowed
+ISO9660/partition-table signatures and its prefix still matches either the
+original media or the staged ISO. Any unrelated media, different ISO, or
+ambiguous state is refused.
 
 The script never guesses a USB target and never alters UEFI boot order. The
 operator selects the verified boot media from the firmware one-time menu. USB

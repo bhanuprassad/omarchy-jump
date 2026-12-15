@@ -133,8 +133,8 @@ test -d "$payload_repo"
 cp -a "$payload_repo" "$WORK_REPO"
 chmod 0755 "$WORK_REPO/omarchy-jump.sh"
 
-fixture="$PAYLOAD_MOUNT/fixture/omarchy-test.iso"
-signature="$PAYLOAD_MOUNT/fixture/omarchy-test.iso.sig"
+fixture="$PAYLOAD_MOUNT/fixture/omarchy-test-x86_64-fast-rc.iso"
+signature="$PAYLOAD_MOUNT/fixture/omarchy-test-x86_64-fast-rc.iso.sig"
 release_key="$PAYLOAD_MOUNT/fixture/test-release.asc"
 release_fingerprint="$(tr -d '[:space:]' <"$PAYLOAD_MOUNT/fixture/test-release.fingerprint")"
 
@@ -329,8 +329,8 @@ if [[ "$expectation" == "official-oneshot-pass" ]]; then
   mkdir -p "$official_mount"
   mount -t 9p -o trans=virtio,version=9p2000.L,ro,nodev,nosuid,noexec \
     omarchy_official "$official_mount"
-  official_iso="$official_mount/omarchy-4.0.0.iso"
-  official_signature="$official_mount/omarchy-4.0.0.iso.sig"
+  official_iso="$official_mount/omarchy-4.6.1-x86.iso"
+  official_signature="$official_mount/omarchy-4.6.1-x86.iso.sig"
   test -f "$official_iso"
   test -f "$official_signature"
 
@@ -375,7 +375,7 @@ if [[ "$expectation" == "oneshot-pass" ]]; then
   boot_work=/root/omarchy-jump-boot-fixture
   boot_tree="$boot_work/tree"
   initramfs_tree="$boot_work/initramfs"
-  boot_iso="$boot_work/omarchy-boot-test.iso"
+  boot_iso="$boot_work/omarchy-test-x86_64-fast-rc.iso"
   boot_signature="$boot_iso.sig"
   test_gnupg="$boot_work/gnupg"
   rm -rf -- "$boot_work"
@@ -402,9 +402,10 @@ INIT
     find . -print0 | cpio --null --create --format=newc 2>/dev/null | gzip -9
   ) >"$boot_tree/arch/boot/x86_64/initramfs-linux-t2.img"
   dd if=/dev/zero of="$boot_tree/arch/x86_64/airootfs.sfs" bs=1M count=1 status=none
+  # shellcheck disable=SC2016 # GRUB substitutes these placeholder variables at boot.
   printf '%s\n' \
     'menuentry "Omarchy boot fixture" --class arch --id '\''archlinux'\'' {' \
-    '  linux /arch/boot/x86_64/vmlinuz-linux-t2 archisobasedir=arch console=ttyS0,115200n8 rdinit=/init panic=-1 quiet' \
+    '  linux /arch/boot/x86_64/vmlinuz-linux-t2 archisobasedir=arch img_dev=UUID=${archiso_img_dev_uuid} img_loop="${iso_path}" console=ttyS0,115200n8 rdinit=/init panic=-1 quiet' \
     '  initrd /arch/boot/x86_64/initramfs-linux-t2.img' \
     '}' >"$boot_tree/boot/grub/loopback.cfg"
   xorriso -as mkisofs -quiet -R -J -V OMARCHY_BOOT_TEST -o "$boot_iso" "$boot_tree"

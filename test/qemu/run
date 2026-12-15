@@ -217,26 +217,29 @@ if [[ "$expectation" == "official-oneshot-pass" ]]; then
     printf 'official source directory contains characters unsafe for QEMU -fsdev\n' >&2
     exit 1
   }
-  official_iso="$official_source_dir/omarchy-4.0.0.iso"
-  official_signature="$official_source_dir/omarchy-4.0.0.iso.sig"
+  official_iso="$official_source_dir/omarchy-4.6.1-x86.iso"
+  official_signature="$official_source_dir/omarchy-4.6.1-x86.iso.sig"
   [[ -f "$official_iso" && ! -L "$official_iso" ]] || {
-    printf 'official source directory is missing omarchy-4.0.0.iso\n' >&2
+    printf 'official source directory is missing omarchy-4.6.1-x86.iso\n' >&2
     exit 1
   }
   [[ -f "$official_signature" && ! -L "$official_signature" ]] || {
-    printf 'official source directory is missing omarchy-4.0.0.iso.sig\n' >&2
+    printf 'official source directory is missing omarchy-4.6.1-x86.iso.sig\n' >&2
     exit 1
   }
   official_iso_sha256="$(sha256sum "$official_iso" | awk '{ print $1 }')"
   official_signature_sha256="$(sha256sum "$official_signature" | awk '{ print $1 }')"
-  qemu_memory=9216
+  qemu_memory=8192
   qemu_smp=4
   qemu_timeout=35m
+  target_image="$work_dir/install-target.qcow2"
+  qemu-img create -q -f qcow2 "$target_image" 40G
   qmp_directory="$(mktemp -d /tmp/omarchy-jump-qmp.XXXXXX)"
   qmp_socket="$qmp_directory/control.sock"
   qemu_extra_args+=(
     -fsdev "local,id=official_source,path=$official_source_dir,security_model=none,readonly=on,multidevs=remap"
     -device "virtio-9p-pci,fsdev=official_source,mount_tag=omarchy_official"
+    -drive "if=virtio,format=qcow2,file=$target_image"
     -device virtio-vga
     -qmp "unix:$qmp_socket,server=on,wait=off"
   )
@@ -375,7 +378,7 @@ fi
 
 if [[ "$expectation" == "usb-pass" ]]; then
   expected_iso="$work_dir/expected-usb.iso"
-  xorriso -osirrox on -indev "$payload_iso" -extract /fixture/omarchy-test.iso "$expected_iso" >/dev/null 2>&1
+  xorriso -osirrox on -indev "$payload_iso" -extract /fixture/omarchy-test-x86_64-fast-rc.iso "$expected_iso" >/dev/null 2>&1
   iso_bytes="$(stat -c '%s' -- "$expected_iso")"
   expected_sha256="$(sha256sum "$expected_iso" | awk '{ print $1 }')"
   actual_sha256="$(head -c "$iso_bytes" -- "$usb_image" | sha256sum | awk '{ print $1 }')"
@@ -392,9 +395,10 @@ if [[ "$expectation" == "oneshot-pass" ]]; then
   grep -Fq 'QEMU_ONESHOT_RETURN:PASS' "$serial_log"
 fi
 if [[ "$expectation" == "official-oneshot-pass" ]]; then
-  grep -Fq 'QEMU_OFFICIAL_LIVE_BOOTED' "$serial_log"
-  grep -Fq 'QEMU_OFFICIAL_SOURCE_RELEASED:PASS' "$serial_log"
-  grep -Fq 'QEMU_OFFICIAL_RETURN:PASS' "$serial_log"
+  [[ "$(grep -Fc 'QEMU_OFFICIAL_LIVE_BOOTED' "$serial_log")" == 1 ]]
+  grep -Fq 'omarchy-root.sfs: OK' "$serial_log"
+  grep -Fq 'QEMU_OFFICIAL_STREAMING_MEDIUM:PASS' "$serial_log"
+  [[ "$(grep -Fc 'QEMU_OFFICIAL_RETURN:PASS' "$serial_log")" == 1 ]]
   test -s "$result_dir/official-live-greeter.png"
   test -s "$result_dir/official-live-shell.png"
 fi

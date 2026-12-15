@@ -64,6 +64,28 @@ tests are compositional rather than one continuous VM run. Release `v0.2.0`
 is the immutable proposal target. Completing the checklist does not imply
 upstream review, acceptance, support, or endorsement.
 
+## Current 4.6.1 compatibility update
+
+The compatibility work for the stable `omarchy-4.6.1-x86.iso` release is
+validated against upstream `omacom-io/omarchy-iso` commit
+`852c7d27ca675006745ccf584aa25c327e628926`. Its acceptance harness SHA-256 is
+`ec2d9286e37c461ebaa8db8e5fc35e672d33e5b92c781afd8c3f1743b8e791a3`; the
+official 4.6.1 ISO SHA-256 is
+`9421056d1963885737e2748ccd8e4c64776a04c335588c8dd70c97b621d4a594` and the
+detached signature SHA-256 is
+`91564e2e57ea2ff8adba7b3e0c37cff2ef963406c0237a98d0df7711ff374fae`.
+The pinned publisher fingerprint is unchanged.
+
+The 4.6.1 ISO keeps `copytoram=n` and `initramfs_options=size=90%` on its
+exact `archlinux` live entry, requires the mounted boot medium and an
+`omarchy-root.sfs`/checksum chain, and uses the greeter text “Linux by DHH”.
+Its installer excludes the boot-medium disk from install targets, so no-USB
+streaming staging requires a separate eligible target disk. The launcher
+retains legacy 4.0.0-style copy-to-RAM injection only for older ISOs that lack
+the newer loopback arguments. The [launcher run](evidence/2026-12-15-qemu.md) and
+[upstream installation](evidence/2026-12-15-full-install.md) passed in
+separate VMs on December 15, 2026.
+
 ## Submitted proposal outline
 
 The published discussion expands this outline with immutable `v0.2.0` source,
