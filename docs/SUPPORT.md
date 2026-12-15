@@ -7,9 +7,13 @@ support claim.
 ## Evidence snapshot
 
 The following disposable-QEMU results passed on 2026-08-22 EDT
-(2026-08-23 UTC). Every guest used x86-64 Q35/SMM with KVM, a fresh qcow2
-overlay, a fresh copy of the selected OVMF variable store, its distribution's
-vendor shim/GRUB UEFI entry, and a signed test-only ISO fixture.
+(2026-08-23 UTC) for the historical Omarchy 4.0.0 release. Every guest used
+x86-64 Q35/SMM with KVM, a fresh qcow2 overlay, a fresh copy of the selected
+OVMF variable store, its distribution's vendor shim/GRUB UEFI entry, and a
+signed test-only ISO fixture. They are preserved as 4.0.0 evidence; the launcher
+now supports both legacy 4.0.0-style ISOs and newer streaming ISOs including
+4.6.1, and the updated QEMU gates in `test/qemu/` must produce separate evidence
+for 4.6.1 rather than rewriting these results.
 
 “Stage transaction” means signature verification, ISO parsing, managed-entry
 generation, complete GRUB regeneration, exact menu-ID validation, manual
@@ -27,7 +31,16 @@ rollback removed the managed state.
 | Rocky | Rocky Linux 10.2 generic cloud; XFS `/` and `/boot`, FAT ESP | `SecureBoot=0`, `SetupMode=1` | Expected safe rejection: `grubenv` is on XFS |
 | Secure Boot | Ubuntu 26.04 LTS with Microsoft-enrolled OVMF variables | `SecureBoot=1`, `SetupMode=0` | Both GRUB and USB modes rejected before launcher state, GRUB, `grubenv`, or ESP changes |
 | USB | Ubuntu 26.04 LTS plus a 64 MiB removable QEMU USB-storage disk | `SecureBoot=0`, `SetupMode=1` | Root-disk alias, mounted, non-empty, and active-swap targets rejected unchanged; empty target raw-write and independent host read-back PASS |
-| Official ISO | Unchanged signed Omarchy 4.0.0 ISO launched from the Ubuntu row with 9 GiB RAM | `SecureBoot=0`, `SetupMode=1` | Official greeter reached; live OS identified itself as Omarchy 4.0.0; staging filesystem released; one-shot return and rollback PASS |
+| Official ISO (historical 4.0.0) | Unchanged signed Omarchy 4.0.0 ISO launched from the Ubuntu row with 9 GiB RAM | `SecureBoot=0`, `SetupMode=1` | Official greeter reached; live OS identified itself as Omarchy 4.0.0; staging filesystem released; one-shot return and rollback PASS |
+
+The historical official-ISO row is 4.0.0 copy-to-RAM evidence only. Newer
+streaming ISOs such as 4.6.1 use `copytoram=n` and retain the mounted boot
+medium (`/run/archiso/bootmnt` with `omarchy-root.sfs` and its checksum chain),
+so the updated `official` gate expects a separate 40 GiB install-target disk,
+an 8 GiB guest, the real “Linux by DHH” greeter, and
+`QEMU_OFFICIAL_STREAMING_MEDIUM:PASS` instead of the old source-release
+unmount check. That updated row is not represented by the historical 4.0.0
+report.
 
 The cloud-image source URLs and expected digests are pinned in
 [`test/qemu/matrix`](../test/qemu/matrix). Reproduce one row or the whole
@@ -45,16 +58,20 @@ interactive harness completed installation and booted the installed system on
 The synthetic one-shot fixture is intentionally tiny and signed by an
 ephemeral test key accepted only by a disposable copy of the launcher. It
 isolates the one-shot GRUB state machine and return/rollback behavior. The
-separate official row proves that unchanged Omarchy 4.0.0 reaches its greeter,
-releases the staged host filesystem, and returns without installation. It does
-not by itself prove that a full Omarchy installation succeeds.
+separate historical official row proves that unchanged Omarchy 4.0.0 reached
+its greeter, released the staged host filesystem, and returned without
+installation. It does not by itself prove that a full Omarchy installation
+succeeds, and it does not claim the 4.6.1 streaming contract. The updated
+4.6.1 official row instead asserts the retained streaming boot medium and a
+separate install target; it must produce its own recorded result before any
+4.6.1 support claim is made.
 
-The separate full-install gate proves that the same exact signed ISO completes
-the official repository's interactive install-only acceptance path on a fresh
-40 GiB virtual disk and boots the installed Omarchy system. It boots the ISO
-directly through the upstream harness, not through this launcher's GRUB entry.
-Together the two tests are compositional evidence; they are not one continuous
-launcher-to-install run in the same VM.
+The separate historical full-install gate proves that the exact signed 4.0.0
+ISO completed the official repository's interactive install-only acceptance
+path on a fresh 40 GiB virtual disk and booted the installed Omarchy system. It
+ran the ISO directly through the upstream harness, not through this launcher's
+GRUB entry. Together the two tests are compositional evidence; they are not one
+continuous launcher-to-install run in the same VM.
 
 Therefore:
 
@@ -81,8 +98,16 @@ Therefore:
 - multi-device Btrfs
 - GRUB environment blocks on Btrfs, XFS, encrypted storage, LVM, RAID, or any
   filesystem whose one-shot clear semantics are not proven safe
-- ARM and other non-x86-64 machines
+- ARM and other non-x86-64 machines for the launcher host; the ISO parser
+  validates x86-64 and aarch64 loopback layouts, but the current launcher runs
+  only on x86-64 UEFI hosts
+- streaming (newer 4.6.1-style) no-USB staging when the staging host disk is
+  the only eligible install target, because the official installer excludes
+  the boot-medium disk from install targets
 - an ISO without a detached signature from the pinned official release key
+- malformed, duplicate, or unrelated loopback menu-entry layouts,
+  conflicting or duplicated `copytoram`/`initramfs_options` values, missing or
+  hash-mismatched root-image/checksum chain files, and unsafe ISO filenames
 
 These are fail-closed boundaries, not assertions that future support is
 impossible. Each needs a purpose-built backend and its own boot/rollback tests.
@@ -94,8 +119,19 @@ but it still requires an x86-64 UEFI host, an identifiable active UEFI boot
 disk, Secure Boot disabled for the current ISO, a valid official signature,
 and an explicitly selected empty whole removable USB disk. “Empty” means no
 partitions, filesystems, or signatures recognized by the kernel and `wipefs`.
-The raw write can still overwrite unrecognized residual bytes.
+The raw write can still overwrite unrecognized residual bytes. Before writing,
+the ISO size must align to the device's logical sector, physical sector, and
+ISO9660 2048-byte sectors; unsupported or misaligned media are refused.
+
+The launcher records a root-owned ownership marker before writing. If the write
+is interrupted, rerunning the exact same `--usb` command and ISO can resume
+only that owned partial write after the device identity, allowed residual
+signatures, and prefix hash are rechecked; unrelated or ambiguous media are
+refused. The marker is removed only after read-back verification succeeds.
 
 The USB is boot media. It is not swap, zram, or an extension of physical RAM.
-The installer reads from it directly instead of using this launcher's
-`copytoram` GRUB path.
+For legacy copy-to-RAM ISOs the no-USB GRUB entry injects `copytoram=y`; newer
+streaming ISOs retain upstream `copytoram=n` and `initramfs_options=size=90%`
+and keep the boot medium mounted. In streaming mode the USB is the boot medium
+and is excluded from install targets, so a separate destination disk is still
+required.

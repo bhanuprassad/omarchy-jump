@@ -15,15 +15,19 @@ readonly PROGRAM="${0##*/}"
 readonly PROGRAM_VERSION="0.2.0"
 readonly ENTRY_ID="omarchy-jump"
 readonly MENU_TITLE="Omarchy installer (one time)"
-readonly DEFAULT_ISO_URL="https://iso.omarchy.org/omarchy-4.0.0.iso"
+readonly DEFAULT_ISO_URL="https://iso.omarchy.org/omarchy-4.6.1-x86.iso"
 readonly OFFICIAL_RELEASE_FINGERPRINT="40DFB630FF42BCFFB047046CF0134EE680CAC571"
 readonly MAX_ISO_BYTES=17179869184
 readonly MAX_SIGNATURE_BYTES=1048576
 readonly STAGING_RESERVE_BYTES=536870912
 readonly STAGING_OVERHEAD_BYTES=16777216
-readonly STATE_DIR="/var/lib/omarchy-jump"
-readonly IMAGE_DIR="$STATE_DIR/images"
-readonly GRUB_SCRIPT="/etc/grub.d/40_omarchy"
+# Streaming-mode (newer ISOs with copytoram=n) RAM checks follow the installer's
+# own memory calibration terms rather than the old copy-to-RAM threshold.
+readonly STREAMING_PRETOUCH_MIB=1536
+readonly STREAMING_INSTALL_MIB=2048
+STATE_DIR="/var/lib/omarchy-jump"
+IMAGE_DIR="$STATE_DIR/images"
+GRUB_SCRIPT="/etc/grub.d/40_omarchy"
 readonly LEGACY_MARKER='menuentry "Omarchy installer"'
 readonly MANAGED_MARKER="# Managed by omarchy-jump. DO NOT EDIT."
 
@@ -63,7 +67,26 @@ ISO_MOUNT=""
 KERNEL_PATH=""
 INITRD_PATHS=()
 ISO_KERNEL_ARGS=()
+ISO_STORAGE_SOURCE=""
 ROOT_IMAGE_BYTES=0
+ISO_ARCH=""
+ISO_ROOT_IMAGE_BYTES=0
+ISO_ROOT_IMAGE_PATH=""
+ISO_AIROOTFS_PATH=""
+ISO_AIROOTFS_SHA512_PATH=""
+ISO_ROOT_CHECKSUM_PATH=""
+ISO_BOOT_MODE=""
+ISO_COPYTORAM=""
+ISO_INITRAMFS_OPTIONS=""
+ISO_KERNEL_BRANCHES=()
+ISO_LIVE_KERNEL=""
+ISO_T2_KERNEL=""
+ISO_DEFAULT_KERNEL_PATH=""
+ISO_DEFAULT_INITRD_PATHS=()
+ISO_T2_KERNEL_PATH=""
+ISO_T2_INITRD_PATHS=()
+ISO_HAS_T2_BRANCH=0
+ISO_RELEASE_NAME=""
 GRUB_FS_MODULE=""
 GRUB_PARTMAP_MODULE=""
 GRUB_FS_UUID=""
@@ -72,8 +95,18 @@ INITRAMFS_ISO_PATH=""
 INITRAMFS_IMG_FLAGS=""
 
 TEMP_PATHS=()
+MANIFEST_TRANSACTION_ACTIVE=0
+PREVIOUS_MANIFEST_BACKUP=""
+PREVIOUS_MANIFEST_EXISTED=0
 USB_WRITE_STARTED=0
 USB_WRITE_COMPLETE=0
+USB_PARTIAL_MARKER_PATH=""
+USB_PARTIAL_MARKER_PRESENT=0
+USB_PARTIAL_MARKER_IDENTITY=""
+USB_PARTIAL_MARKER_ISO_SHA256=""
+USB_PARTIAL_MARKER_ISO_BYTES=""
+USB_PARTIAL_MARKER_PREFIX_SHA256=""
+USB_OWNED_PARTIAL_RECOVERY=0
 VERIFIED_USB_DEVICE=""
 ACTIVE_BOOT_DISK=""
 ACTIVE_ESP_PARTITION=""
@@ -336,8 +369,16 @@ cleanup() {
     fi
   fi
 
+  if ((MANIFEST_TRANSACTION_ACTIVE == 1)); then
+    if restore_manifest_after_failure; then
+      warn "restored the previous rollback manifest because the GRUB transaction did not complete"
+    else
+      warn "URGENT: the GRUB transaction did not complete and the previous rollback manifest could not be restored"
+    fi
+  fi
+
   if ((USB_WRITE_STARTED == 1 && USB_WRITE_COMPLETE == 0)); then
-    warn "the USB write did not complete; the selected USB may be partially overwritten and must be reflashed before use"
+    warn "the USB write did not complete; the selected USB may be partially overwritten. Rerunning the same --usb command can recover this owned partial write (${USB_PARTIAL_MARKER_PATH:-marker unavailable}); otherwise reflash it before use"
   fi
 
   if [[ -n "$ISO_MOUNT" ]] && mountpoint -q -- "$ISO_MOUNT" 2>/dev/null; then
@@ -413,6 +454,137 @@ prepare_state_dir() {
 
   exec {LOCK_FD}>"$lock_file"
   flock -n "$LOCK_FD" || die "another omarchy-jump process is running"
+  cleanup_stale_state_dirs "$STATE_DIR" "$IMAGE_DIR"
+  # shellcheck disable=SC2119 # Production uses the fixed candidate list; tests may pass directories.
+  cleanup_stale_grub_temps
+}
+
+remove_root_owned_stale_file() {
+  local path="$1"
+  local expected_uid="$2"
+  local basename=""
+  local owner=""
+
+  [[ -e "$path" && ! -L "$path" && -f "$path" ]] || return 1
+  basename="${path##*/}"
+  [[ "$basename" =~ \.[A-Za-z0-9]{6}(\.cfg)?$ ]] || return 1
+  owner="$(stat -c '%u' -- "$path" 2>/dev/null)" || return 1
+  [[ "$owner" == "$expected_uid" ]] || return 1
+  rm -f -- "$path"
+}
+
+cleanup_stale_state_dirs() {
+  local state_dir="$1"
+  local image_dir="$2"
+  local expected_uid=""
+  local path=""
+  local owner=""
+  local staging_paths=()
+  local state_paths=()
+  local changed=0
+
+  expected_uid="${EUID:-$(id -u)}"
+  shopt -s nullglob
+  staging_paths=(
+    "$image_dir"/.local-iso.??????
+    "$image_dir"/.local-sig.??????
+    "$image_dir"/.download-iso.??????
+    "$image_dir"/.download-sig.??????
+    "$image_dir"/.emergency-reserve.??????
+  )
+  state_paths=(
+    "$state_dir"/gnupg.??????
+    "$state_dir"/gpg-status.??????
+    "$state_dir"/iso-mount.??????
+    "$state_dir"/previous-grub-script.??????
+    "$state_dir"/previous-manifest.??????
+    "$state_dir"/rollback-script.??????
+    "$state_dir"/menuentry.??????.cfg
+    "$state_dir"/grub-refresh.??????
+    "$state_dir"/manifest.??????
+    "$state_dir"/usb-partial.??????
+  )
+  shopt -u nullglob
+
+  for path in "${staging_paths[@]}" "${state_paths[@]}"; do
+    [[ -e "$path" && ! -L "$path" ]] || continue
+    owner="$(stat -c '%u' -- "$path" 2>/dev/null)" || continue
+    [[ "$owner" == "$expected_uid" ]] || continue
+    case "$path" in
+      "$image_dir"/.* | "$state_dir"/gpg-status.* | "$state_dir"/previous-grub-script.* | \
+        "$state_dir"/previous-manifest.* | "$state_dir"/rollback-script.* | \
+        "$state_dir"/menuentry.*.cfg | "$state_dir"/grub-refresh.* | \
+        "$state_dir"/manifest.* | "$state_dir"/usb-partial.*)
+        if remove_root_owned_stale_file "$path" "$expected_uid"; then
+          changed=1
+        fi
+        ;;
+      "$state_dir"/gnupg.*)
+        if [[ -d "$path" ]] && rm -rf --one-file-system -- "$path"; then
+          changed=1
+        fi
+        ;;
+      "$state_dir"/iso-mount.*)
+        if [[ -d "$path" ]]; then
+          if mountpoint -q -- "$path" 2>/dev/null; then
+            umount -- "$path" 2>/dev/null || continue
+          fi
+          if rmdir -- "$path" 2>/dev/null; then
+            changed=1
+          fi
+        fi
+        ;;
+    esac
+  done
+
+  if ((changed == 1)); then
+    sync -f "$image_dir" 2>/dev/null || true
+    sync -f "$state_dir" 2>/dev/null || true
+    warn "cleaned stale private temporary artifacts from a previous interrupted run"
+  fi
+}
+
+# shellcheck disable=SC2120 # Optional candidate directories are supplied only by unit tests.
+cleanup_stale_grub_temps() {
+  local directory=""
+  local path=""
+  local expected_uid=""
+  local total_changed=0
+  local directory_changed=0
+  local candidate_dirs=()
+  local candidates=()
+
+  if (($# > 0)); then
+    candidate_dirs=("$@")
+  else
+    candidate_dirs=(/etc/grub.d /boot/grub /boot/grub2)
+  fi
+  expected_uid="${EUID:-$(id -u)}"
+  for directory in "${candidate_dirs[@]}"; do
+    [[ -d "$directory" && ! -L "$directory" ]] || continue
+    root_controls_path "$directory" || continue
+    directory_changed=0
+    shopt -s nullglob
+    candidates=(
+      "$directory"/.40_omarchy.??????
+      "$directory"/.40_omarchy.restore.??????
+      "$directory"/.grub.cfg.??????
+      "$directory"/.grub.cfg.backup.??????
+    )
+    shopt -u nullglob
+    for path in "${candidates[@]}"; do
+      if remove_root_owned_stale_file "$path" "$expected_uid"; then
+        directory_changed=1
+        total_changed=1
+      fi
+    done
+    if ((directory_changed == 1)); then
+      sync -f "$directory" 2>/dev/null || true
+    fi
+  done
+  if ((total_changed == 1)); then
+    warn "cleaned stale private GRUB temporary files from a previous interrupted run"
+  fi
 }
 
 ensure_secure_directory() {
@@ -990,8 +1162,10 @@ plain_storage_source() {
   local device_type=""
 
   source="$(findmnt -n -o SOURCE --target "$path")" || die "could not resolve storage for $purpose"
+  [[ -n "$source" ]] || die "$purpose has no visible storage source"
   device="${source%%\[*}"
-  device="$(readlink -f -- "$device")"
+  [[ -n "$device" ]] || die "$purpose has no block device source: $source"
+  device="$(readlink -f -- "$device")" || die "could not resolve $purpose storage device: $source"
   case "$device" in
     /dev/mapper/* | /dev/dm-* | /dev/md* | /dev/zvol/*)
       die "$purpose is on unsupported device-mapper, RAID, or ZFS storage: $device"
@@ -1002,7 +1176,8 @@ plain_storage_source() {
       ;;
   esac
 
-  device_type="$(lsblk -ndo TYPE -- "$device" 2>/dev/null | head -n 1)"
+  device_type="$(lsblk -ndo TYPE -- "$device" 2>/dev/null)" ||
+    die "could not inspect $purpose storage device type: $device"
   case "$device_type" in
     disk | part) ;;
     *)
@@ -1560,6 +1735,58 @@ validate_https_url() {
     die "$description contains unsupported characters"
 }
 
+validate_iso_filename() {
+  local name="$1"
+  local rest=""
+  local preset=""
+  local base=""
+  local version='[0-9]+(\.[0-9]+)+'
+  local arch='-(x86|aarch64|snapdragon)'
+  local internal_tag='-(x86_64|aarch64|snapdragon|fast|cix|devssh)'
+  local internal_channel='(edge|local|dev|quattro|rc|rehearsal|stable)'
+
+  [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.iso$ ]] || return 1
+  [[ "$name" != *..* ]] || return 1
+  [[ "$name" == omarchy-*.iso ]] || return 1
+  [[ "$name" != omarchy-oem-* ]] || return 1
+
+  rest="${name#omarchy-}"
+  rest="${rest%.iso}"
+  if [[ "$rest" =~ ^([a-z]{2})-(.+)$ ]]; then
+    preset="${BASH_REMATCH[1]}"
+    rest="${BASH_REMATCH[2]}"
+    [[ "$preset" =~ ^[a-z]{2}$ ]] || return 1
+  fi
+
+  # Stable and release-candidate names, including the bare -rc spelling used
+  # by upstream omarchy-iso-release and the legacy pre-4.5 un-suffixed layout.
+  if [[ "$rest" =~ ^(${version})(-?rc[0-9]+)?${arch}$ ]]; then
+    return 0
+  fi
+  if [[ "$rest" =~ ^(${version})-rc${arch}$ ]]; then
+    return 0
+  fi
+  if [[ "$rest" =~ ^(${version})(-?rc[0-9]+)?$ ]]; then
+    return 0
+  fi
+
+  # Nightly edge releases: omarchy-edge-<dotted-version>[-aarch64|-snapdragon].
+  if [[ "$rest" =~ ^edge-(${version})(-(aarch64|snapdragon))?$ ]]; then
+    return 0
+  fi
+
+  # Internal build names, with an optional preset, date/build version,
+  # architecture or compression tags, and a channel suffix.
+  if [[ "$rest" =~ ^(.+)-${internal_channel}$ ]]; then
+    base="${BASH_REMATCH[1]}"
+    if [[ "$base" =~ ^(test|[0-9]{4}(\.[0-9]+)+|[0-9]{4}-[0-9]{2}-[0-9]{2})((${internal_tag})*)$ ]]; then
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
 download_https() {
   local url="$1"
   local destination="$2"
@@ -1699,6 +1926,7 @@ stage_local_iso() {
 
   source="$(readlink -f -- "$ISO_SOURCE")"
   [[ -n "$source" && -f "$source" && ! -L "$ISO_SOURCE" ]] || die "ISO not found or is a symlink: $ISO_SOURCE"
+  ISO_RELEASE_NAME="${source##*/}"
 
   if ((SIGNATURE_OPTION_SET == 1)); then
     signature="$(readlink -f -- "$SIGNATURE_SOURCE")"
@@ -1751,7 +1979,9 @@ stage_downloaded_iso() {
   validate_https_url "$SIGNATURE_URL" "signature URL"
   url_name="${ISO_URL%%\?*}"
   url_name="${url_name##*/}"
-  [[ "$url_name" =~ ^omarchy-[A-Za-z0-9._-]+\.iso$ ]] || die "ISO URL must end in a safe omarchy-*.iso filename"
+  validate_iso_filename "$url_name" ||
+    die "ISO URL must end in a recognized safe official omarchy release or build filename: $url_name"
+  ISO_RELEASE_NAME="$url_name"
   final_iso="$IMAGE_DIR/$url_name"
   final_signature="${final_iso}.sig"
 
@@ -1813,102 +2043,680 @@ safe_iso_path() {
   [[ "$path" =~ ^/[A-Za-z0-9._+/-]+$ && "$path" != *".."* ]]
 }
 
+require_iso_file() {
+  local relative_path="$1"
+  local description="$2"
+  local full_path=""
+
+  safe_iso_path "$relative_path" || die "unsafe $description path in signed ISO: $relative_path"
+  full_path="$ISO_MOUNT$relative_path"
+  [[ -f "$full_path" && ! -L "$full_path" ]] ||
+    die "$description is missing or not a regular file in the signed ISO: $relative_path"
+}
+
+iso_file_size() {
+  local relative_path="$1"
+  local description="$2"
+  local bytes=""
+
+  bytes="$(stat -c '%s' -- "$ISO_MOUNT$relative_path")" ||
+    die "could not inspect $description size: $relative_path"
+  [[ "$bytes" =~ ^[0-9]+$ && "$bytes" -gt 0 ]] ||
+    die "$description is empty or has an invalid size: $relative_path"
+  printf '%s\n' "$bytes"
+}
+
+verify_sha256_file_entry() {
+  local directory="$1"
+  local expected_name="$2"
+  local expected_digest="$3"
+  local file_path="$directory/$expected_name"
+  local actual_digest=""
+
+  require_iso_file "$file_path" "root-image checksum member"
+  actual_digest="$(sha256sum -- "$ISO_MOUNT$file_path" | awk '{ print $1 }')" ||
+    die "could not hash root-image checksum member: $file_path"
+  [[ "$actual_digest" == "$expected_digest" ]] ||
+    die "root-image checksum mismatch for $file_path"
+}
+
+validate_root_image_chain() {
+  local basedir="$1"
+  local arch="$2"
+  local directory=""
+  local root_path=""
+  local checksum_path=""
+  local airootfs_sfs=""
+  local airootfs_erofs=""
+  local airootfs_sha512_path=""
+  local airootfs_sha512_line=""
+  local airootfs_expected_digest=""
+  local airootfs_listed_name=""
+  local airootfs_actual_digest=""
+  local root_entry_count=0
+  local checksum_line=""
+  local checksum_digest=""
+  local checksum_name=""
+  local checksum_seen=""
+  local line_count=0
+  local root_required=0
+  local root_present=0
+  local checksum_present=0
+  local checksum_lines=()
+
+  directory="/$basedir/$arch"
+  root_path="$directory/omarchy-root.sfs"
+  checksum_path="$directory/omarchy-root.sfs.sha256"
+  airootfs_sfs="$directory/airootfs.sfs"
+  airootfs_erofs="$directory/airootfs.erofs"
+  airootfs_sha512_path="$directory/airootfs.sha512"
+
+  if [[ -f "$ISO_MOUNT$airootfs_sfs" && ! -L "$ISO_MOUNT$airootfs_sfs" ]]; then
+    [[ ! -e "$ISO_MOUNT$airootfs_erofs" && ! -L "$ISO_MOUNT$airootfs_erofs" ]] ||
+      die "signed ISO contains both airootfs.sfs and airootfs.erofs under $directory"
+    ISO_AIROOTFS_PATH="$airootfs_sfs"
+  elif [[ -f "$ISO_MOUNT$airootfs_erofs" && ! -L "$ISO_MOUNT$airootfs_erofs" ]]; then
+    ISO_AIROOTFS_PATH="$airootfs_erofs"
+  else
+    die "could not find a regular airootfs.sfs or airootfs.erofs under $directory"
+  fi
+  ROOT_IMAGE_BYTES="$(iso_file_size "$ISO_AIROOTFS_PATH" "airootfs image")"
+
+  [[ "$ISO_BOOT_MODE" == "streaming" ]] && root_required=1
+  [[ -e "$ISO_MOUNT$root_path" || -L "$ISO_MOUNT$root_path" ]] && root_present=1
+  [[ -e "$ISO_MOUNT$checksum_path" || -L "$ISO_MOUNT$checksum_path" ]] && checksum_present=1
+  if ((root_required == 1 || root_present == 1 || checksum_present == 1)); then
+    require_iso_file "$root_path" "root image"
+    require_iso_file "$checksum_path" "root-image checksum"
+    ISO_ROOT_IMAGE_PATH="$root_path"
+    ISO_ROOT_CHECKSUM_PATH="$checksum_path"
+    ISO_ROOT_IMAGE_BYTES="$(iso_file_size "$root_path" "root image")"
+
+    while IFS= read -r checksum_line || [[ -n "$checksum_line" ]]; do
+      [[ -n "$checksum_line" ]] || die "root-image checksum file contains an empty line"
+      line_count=$((line_count + 1))
+      [[ "$checksum_line" =~ ^([a-f0-9]{64})[[:space:]][[:space:]]([^[:space:]/]+)$ ]] ||
+        die "malformed root-image checksum line: $checksum_line"
+      checksum_digest="${BASH_REMATCH[1]}"
+      checksum_name="${BASH_REMATCH[2]}"
+      [[ "$checksum_name" != "." && "$checksum_name" != ".." && "$checksum_name" != *..* ]] ||
+        die "unsafe root-image checksum member: $checksum_name"
+      case "$checksum_name" in
+        omarchy-root.sfs) root_entry_count=$((root_entry_count + 1)) ;;
+        omarchy-layer.*.tar.zst) ;;
+        *) die "unexpected root-image checksum member: $checksum_name" ;;
+      esac
+      for checksum_seen in "${checksum_lines[@]}"; do
+        [[ "$checksum_seen" != "$checksum_name" ]] ||
+          die "duplicate root-image checksum member: $checksum_name"
+      done
+      checksum_lines+=("$checksum_name")
+      verify_sha256_file_entry "$directory" "$checksum_name" "$checksum_digest"
+    done <"$ISO_MOUNT$checksum_path"
+    ((line_count > 0 && root_entry_count == 1)) ||
+      die "root-image checksum file must list omarchy-root.sfs exactly once"
+  else
+    ISO_ROOT_IMAGE_PATH=""
+    ISO_ROOT_CHECKSUM_PATH=""
+    ISO_ROOT_IMAGE_BYTES=0
+  fi
+
+  if [[ -e "$ISO_MOUNT$airootfs_sha512_path" || -L "$ISO_MOUNT$airootfs_sha512_path" ]]; then
+    require_iso_file "$airootfs_sha512_path" "airootfs checksum"
+    ISO_AIROOTFS_SHA512_PATH="$airootfs_sha512_path"
+    line_count=0
+    while IFS= read -r airootfs_sha512_line || [[ -n "$airootfs_sha512_line" ]]; do
+      line_count=$((line_count + 1))
+      ((line_count == 1)) || die "airootfs.sha512 must contain exactly one line"
+      [[ "$airootfs_sha512_line" =~ ^([a-f0-9]{128})[[:space:]][[:space:]]([^[:space:]/]+)$ ]] ||
+        die "malformed airootfs.sha512 line"
+      airootfs_expected_digest="${BASH_REMATCH[1]}"
+      airootfs_listed_name="${BASH_REMATCH[2]}"
+      [[ "$airootfs_listed_name" == "${ISO_AIROOTFS_PATH##*/}" ]] ||
+        die "airootfs.sha512 names $airootfs_listed_name instead of ${ISO_AIROOTFS_PATH##*/}"
+    done <"$ISO_MOUNT$airootfs_sha512_path"
+    ((line_count == 1)) || die "airootfs.sha512 is empty"
+    need sha512sum
+    airootfs_actual_digest="$(sha512sum -- "$ISO_MOUNT$ISO_AIROOTFS_PATH" | awk '{ print $1 }')" ||
+      die "could not hash airootfs image"
+    [[ "$airootfs_actual_digest" == "$airootfs_expected_digest" ]] ||
+      die "airootfs.sha512 does not match $ISO_AIROOTFS_PATH"
+  else
+    ISO_AIROOTFS_SHA512_PATH=""
+  fi
+}
+
+parse_live_boot_grammar() {
+  local config="$1"
+  local expected_arch="$2"
+  local lines=()
+  local i=0
+  local line=""
+  local token=""
+  local default_kernel=""
+  local default_count=0
+  local t2_count=0
+  local function_count=0
+  local function_seen=0
+  local t2_function_path=""
+  local default_function_path=""
+  local expected_t2_kernel_path=""
+  local expected_live_prefix=""
+  local smbios_index=-1
+  local function_index=-1
+  local expected_gate=()
+  local gate_offset=0
+  local gate_ok=0
+  local default_set_index=-1
+
+  mapfile -t lines < <(awk '
+    {
+      sub(/\r$/, "", $0)
+      sub(/^[[:space:]]+/, "", $0)
+      sub(/[[:space:]]+$/, "", $0)
+      if ($0 == "" || $0 ~ /^#/) next
+      print
+    }
+  ' "$config")
+
+  expected_live_prefix="/arch/boot/$expected_arch/"
+  expected_t2_kernel_path="${expected_live_prefix}vmlinuz-linux-t2"
+
+  for ((i = 0; i < ${#lines[@]}; i++)); do
+    line="${lines[i]}"
+    if [[ "$line" =~ ^set[[:space:]]+live_kernel=([A-Za-z0-9._-]+)$ ]]; then
+      token="${BASH_REMATCH[1]}"
+      if [[ "$token" == "linux-t2" ]]; then
+        t2_count=$((t2_count + 1))
+      else
+        default_count=$((default_count + 1))
+        default_kernel="$token"
+        default_set_index=$i
+      fi
+    elif [[ "$line" == *live_kernel=* || "$line" =~ ^set[[:space:]]+live_kernel([[:space:]]|$) ]]; then
+      die "unsupported live_kernel assignment in signed ISO loopback config: $line"
+    fi
+    if [[ "$line" == "function live_initrd {" ]]; then
+      function_count=$((function_count + 1))
+      function_index=$i
+    fi
+  done
+
+  ((default_count <= 1)) || die "signed ISO repeats the default live_kernel assignment"
+  ((t2_count <= 1)) || die "signed ISO repeats the linux-t2 live_kernel override"
+  ((function_count <= 1)) || die "signed ISO defines live_initrd more than once"
+
+  if ((default_count == 0 && t2_count == 0 && function_count == 0)); then
+    return 1
+  fi
+  ((default_count == 1)) || die "signed ISO lacks a single default live_kernel assignment"
+
+  if ((t2_count == 1)); then
+    expected_gate=(
+      "if [ -f '$expected_t2_kernel_path' ]; then"
+      "unset sys_vendor"
+      "if insmod smbios; then"
+      "if smbios --type 1 --get-string 4 --set sys_vendor; then"
+      "if [ \"\${sys_vendor}\" == 'Apple Inc.' ]; then"
+      "set live_kernel=linux-t2"
+      "fi"
+      "fi"
+      "fi"
+      "fi"
+    )
+    for ((i = 0; i < ${#lines[@]}; i++)); do
+      if [[ "${lines[i]}" == "set live_kernel=linux-t2" ]]; then
+        smbios_index=$i
+        break
+      fi
+    done
+    ((smbios_index >= 0)) || die "signed ISO lacks the SMBIOS linux-t2 override block"
+    gate_offset=$((smbios_index - 5))
+    ((gate_offset >= 0)) || die "malformed SMBIOS linux-t2 override block in signed ISO"
+    gate_ok=1
+    for ((i = 0; i < ${#expected_gate[@]}; i++)); do
+      [[ "${lines[gate_offset + i]}" == "${expected_gate[i]}" ]] || gate_ok=0
+    done
+    ((gate_ok == 1)) || die "malformed or unguarded SMBIOS linux-t2 override in signed ISO"
+    ((default_set_index >= 0 && default_set_index < gate_offset)) ||
+      die "signed ISO must set the default live_kernel before the linux-t2 override"
+  fi
+
+  if ((function_count == 1)); then
+    expected_gate=(
+      "function live_initrd {"
+      "if [ \"\${live_kernel}\" == 'linux-t2' ]; then"
+      "initrd ${expected_live_prefix}initramfs-linux-t2.img"
+      "else"
+      "initrd ${expected_live_prefix}initramfs-${default_kernel}.img"
+      "fi"
+      "}"
+    )
+    ((function_index + ${#expected_gate[@]} <= ${#lines[@]})) ||
+      die "truncated live_initrd function in signed ISO"
+    for ((i = 0; i < ${#expected_gate[@]}; i++)); do
+      [[ "${lines[function_index + i]}" == "${expected_gate[i]}" ]] ||
+        die "malformed live_initrd function in signed ISO"
+    done
+    t2_function_path="${expected_live_prefix}initramfs-linux-t2.img"
+    default_function_path="${expected_live_prefix}initramfs-${default_kernel}.img"
+    function_seen=1
+  fi
+
+  if ((function_seen == 1)); then
+    ((t2_count == 1)) || die "live_initrd function has a linux-t2 branch without a live_kernel override"
+    ISO_LIVE_KERNEL="$default_kernel"
+    ISO_T2_KERNEL="linux-t2"
+    ISO_DEFAULT_KERNEL_PATH="${expected_live_prefix}vmlinuz-${default_kernel}"
+    ISO_DEFAULT_INITRD_PATHS=("$default_function_path")
+    ISO_T2_KERNEL_PATH="$expected_t2_kernel_path"
+    ISO_T2_INITRD_PATHS=("$t2_function_path")
+    ISO_KERNEL_BRANCHES=("$default_kernel" "linux-t2")
+    ISO_HAS_T2_BRANCH=1
+    return 0
+  fi
+
+  ((t2_count == 0)) || die "signed ISO overrides live_kernel without a live_initrd function"
+  ISO_LIVE_KERNEL="$default_kernel"
+  ISO_T2_KERNEL=""
+  ISO_DEFAULT_KERNEL_PATH="${expected_live_prefix}vmlinuz-${default_kernel}"
+  ISO_DEFAULT_INITRD_PATHS=("/${expected_live_prefix#/}initramfs-${default_kernel}.img")
+  ISO_T2_KERNEL_PATH=""
+  ISO_T2_INITRD_PATHS=()
+  ISO_KERNEL_BRANCHES=("$default_kernel")
+  ISO_HAS_T2_BRANCH=0
+  return 0
+}
+
 parse_loopback_config() {
   local config="$ISO_MOUNT/boot/grub/loopback.cfg"
+  local entry_output=""
+  local entry_lines=()
+  local line=""
   local linux_line=""
   local initrd_line=""
+  local live_call_count=0
+  local gfx_count=0
+  local linux_count=0
+  local initrd_count=0
   local tokens=()
   local token=""
+  local kernel_token=""
+  local basedir_count=0
+  local img_dev_count=0
+  local img_loop_count=0
+  local copytoram_count=0
+  local initramfs_options_count=0
+  local earlymodules_count=0
+  local img_flags_count=0
   local basedir=""
-  local root_image=""
+  local copytoram=""
+  local initramfs_options=""
+  local arch=""
+  local kernel_suffix=""
+  local has_grammar=0
+  local initrd_tokens=()
+  local initrd_token=""
 
-  [[ -f "$config" ]] || die "signed ISO lacks /boot/grub/loopback.cfg"
+  # shellcheck disable=SC2016 # These are literal GRUB variables.
+  [[ -f "$config" && ! -L "$config" ]] || die "signed ISO lacks /boot/grub/loopback.cfg"
 
-  linux_line="$(awk '
-    /^[[:space:]]*menuentry[[:space:]]/ {
-      wanted = ($0 ~ /--id[[:space:]]+[\047\042]archlinux[\047\042]/)
+  entry_output="$(awk '
+    function trim(value) {
+      sub(/^[ \t]+/, "", value)
+      sub(/[ \t]+$/, "", value)
+      return value
     }
-    wanted && /^[[:space:]]*linux(efi)?[[:space:]]/ {
-      sub(/^[[:space:]]+/, "")
-      print
-      exit
+    function inspect_menuentry(header,    n, parts, i, id_count, id_value, literal) {
+      n = split(header, parts, /[ \t]+/)
+      id_count = 0
+      id_value = ""
+      for (i = 1; i <= n; i++) {
+        if (parts[i] == "--id") {
+          id_count++
+          if (i < n)
+            id_value = parts[i + 1]
+        }
+      }
+      if (id_count > 1) {
+        print "malformed menuentry with repeated --id" > "/dev/stderr"
+        bad = 1
+        return 0
+      }
+      if (id_count == 1) {
+        if (id_value !~ /^[\047"][A-Za-z0-9._-]+[\047"]$/) {
+          print "malformed --id value in menuentry" > "/dev/stderr"
+          bad = 1
+          return 0
+        }
+        literal = substr(id_value, 2, length(id_value) - 2)
+        if (literal == "archlinux") {
+          target_count++
+          if (target_count > 1) {
+            print "duplicate archlinux menuentry" > "/dev/stderr"
+            bad = 1
+            return 0
+          }
+          if (header !~ /\{[ \t]*$/) {
+            print "malformed archlinux menuentry header" > "/dev/stderr"
+            bad = 1
+            return 0
+          }
+          in_target = 1
+        }
+      }
+      return 0
     }
-  ' "$config")"
-  initrd_line="$(awk '
-    /^[[:space:]]*menuentry[[:space:]]/ {
-      wanted = ($0 ~ /--id[[:space:]]+[\047\042]archlinux[\047\042]/)
+    {
+      line = $0
+      if (continued)
+        line = buffered line
+      if (line ~ /\\[ \t]*$/) {
+        sub(/\\[ \t]*$/, "", line)
+        buffered = line
+        continued = 1
+        next
+      }
+      buffered = ""
+      continued = 0
+      trimmed = trim(line)
+      if (trimmed == "" || trimmed ~ /^#/)
+        next
+      if (in_target) {
+        if (trimmed == "}") {
+          in_target = 0
+          closed = 1
+          next
+        }
+        if (trimmed ~ /^menuentry([ \t]|$)/) {
+          print "nested menuentry in archlinux entry" > "/dev/stderr"
+          bad = 1
+          next
+        }
+        print trimmed
+        next
+      }
+      if (trimmed ~ /^menuentry([ \t]|$)/) {
+        inspect_menuentry(trimmed)
+      }
     }
-    wanted && /^[[:space:]]*initrd(efi)?[[:space:]]/ {
-      sub(/^[[:space:]]+/, "")
-      print
-      exit
+    END {
+      if (continued) {
+        print "unterminated backslash continuation in loopback config" > "/dev/stderr"
+        bad = 1
+      }
+      if (in_target && !closed) {
+        print "unterminated archlinux menuentry" > "/dev/stderr"
+        bad = 1
+      }
+      if (target_count != 1) {
+        print "could not find one exact archlinux menuentry" > "/dev/stderr"
+        bad = 1
+      }
+      if (bad)
+        exit 1
     }
-  ' "$config")"
+  ' "$config")" || die "signed ISO loopback.cfg does not contain one valid exact archlinux entry"
+  mapfile -t entry_lines <<<"$entry_output"
 
-  [[ -n "$linux_line" && -n "$initrd_line" ]] || die "could not find the official archlinux loopback entry"
+  for line in "${entry_lines[@]}"; do
+    [[ -n "$line" ]] || continue
+    case "$line" in
+      set\ gfxpayload=*)
+        gfx_count=$((gfx_count + 1))
+        [[ "$line" =~ ^set\ gfxpayload=[A-Za-z0-9_.:-]+$ ]] ||
+          die "unsupported gfxpayload in signed ISO loopback entry"
+        ;;
+      linux\ * | linuxefi\ *)
+        linux_count=$((linux_count + 1))
+        ((linux_count == 1)) || die "signed ISO loopback entry contains multiple kernel commands"
+        linux_line="$line"
+        ;;
+      initrd\ * | initrdefi\ *)
+        initrd_count=$((initrd_count + 1))
+        ((initrd_count == 1)) || die "signed ISO loopback entry contains multiple initrd commands"
+        initrd_line="$line"
+        ;;
+      live_initrd)
+        live_call_count=$((live_call_count + 1))
+        ((live_call_count == 1)) || die "signed ISO loopback entry calls live_initrd more than once"
+        ;;
+      *)
+        die "unsupported command in signed ISO archlinux loopback entry: $line"
+        ;;
+    esac
+  done
+  ((gfx_count <= 1)) || die "signed ISO loopback entry repeats gfxpayload"
+  ((linux_count == 1)) || die "signed ISO loopback entry lacks a single kernel command"
+  ((initrd_count + live_call_count == 1)) ||
+    die "signed ISO loopback entry must have exactly one initrd command or live_initrd call"
+
   IFS=' ' read -r -a tokens <<<"$linux_line"
-  [[ "${tokens[0]}" == "linux" || "${tokens[0]}" == "linuxefi" ]] || die "unexpected loopback kernel command"
+  [[ "${tokens[0]}" == "linux" || "${tokens[0]}" == "linuxefi" ]] ||
+    die "unexpected loopback kernel command"
   ((${#tokens[@]} >= 3)) || die "loopback kernel command is incomplete"
-  KERNEL_PATH="${tokens[1]}"
-  safe_iso_path "$KERNEL_PATH" || die "unsafe kernel path in signed ISO: $KERNEL_PATH"
-  [[ -f "$ISO_MOUNT$KERNEL_PATH" ]] || die "kernel is missing from signed ISO: $KERNEL_PATH"
+  kernel_token="${tokens[1]}"
+
+  [[ "$kernel_token" =~ ^/arch/boot/([A-Za-z0-9_]+)/vmlinuz-(.+)$ ]] ||
+    die "unsupported kernel path in signed ISO: $kernel_token"
+  arch="${BASH_REMATCH[1]}"
+  kernel_suffix="${BASH_REMATCH[2]}"
+  [[ "$arch" == "x86_64" || "$arch" == "aarch64" ]] ||
+    die "unsupported kernel architecture in signed ISO: $arch"
+  ISO_ARCH="$arch"
+  [[ "$kernel_suffix" =~ ^[A-Za-z0-9._-]+$ || "$kernel_suffix" == "\${live_kernel}" ]] ||
+    die "unsupported kernel path in signed ISO: $kernel_token"
 
   ISO_KERNEL_ARGS=()
   for token in "${tokens[@]:2}"; do
     case "$token" in
-      img_dev=* | img_loop=* | img_flags=* | copytoram=* | earlymodules=*)
-        continue
+      archisobasedir=*)
+        basedir_count=$((basedir_count + 1))
+        basedir="${token#*=}"
+        [[ "$basedir" == "arch" ]] || die "signed ISO must use archisobasedir=arch"
+        ISO_KERNEL_ARGS+=("$token")
+        ;;
+      "img_dev=UUID=\${archiso_img_dev_uuid}")
+        img_dev_count=$((img_dev_count + 1))
+        ;;
+      img_dev=*)
+        die "unexpected img_dev placeholder in signed ISO: $token"
+        ;;
+      "img_loop=\"\${iso_path}\"")
+        img_loop_count=$((img_loop_count + 1))
+        ;;
+      img_loop=*)
+        die "unexpected img_loop placeholder in signed ISO: $token"
+        ;;
+      img_flags=*)
+        img_flags_count=$((img_flags_count + 1))
+        [[ "$token" =~ ^img_flags=[A-Za-z0-9_.,:/-]+$ ]] ||
+          die "unsupported img_flags argument in signed ISO: $token"
+        ;;
+      copytoram=*)
+        copytoram_count=$((copytoram_count + 1))
+        copytoram="${token#*=}"
+        ;;
+      initramfs_options=*)
+        initramfs_options_count=$((initramfs_options_count + 1))
+        initramfs_options="${token#*=}"
+        ;;
+      earlymodules=*)
+        earlymodules_count=$((earlymodules_count + 1))
+        [[ "$token" == "earlymodules=loop" ]] ||
+          die "unsupported earlymodules argument in signed ISO: $token"
+        ;;
+      cms_verify | cms_verify=* | archiso_http_srv=*)
+        die "incompatible kernel argument in signed ISO: $token"
+        ;;
+      *)
+        [[ "$token" =~ ^[A-Za-z0-9_.:+,/@%=-]+$ ]] ||
+          die "unsupported kernel argument in signed ISO: $token"
+        ISO_KERNEL_ARGS+=("$token")
         ;;
     esac
-    [[ "$token" =~ ^[A-Za-z0-9_.:+,/@%=-]+$ ]] || die "unsupported kernel argument in signed ISO: $token"
-    ISO_KERNEL_ARGS+=("$token")
-    if [[ "$token" == archisobasedir=* ]]; then
-      basedir="${token#*=}"
-    fi
   done
-  [[ "$basedir" =~ ^[A-Za-z0-9._+-]+$ ]] || die "signed ISO lacks a safe archisobasedir argument"
+  ((basedir_count == 1)) || die "signed ISO loopback entry must contain archisobasedir=arch exactly once"
+  ((img_dev_count == 1)) || die "signed ISO loopback entry must contain img_dev=UUID=\${archiso_img_dev_uuid} exactly once"
+  ((img_loop_count == 1)) || die "signed ISO loopback entry must contain img_loop=\"\${iso_path}\" exactly once"
+  ((img_flags_count <= 1)) || die "signed ISO loopback entry repeats img_flags"
+  ((earlymodules_count <= 1)) || die "signed ISO loopback entry repeats earlymodules"
 
-  IFS=' ' read -r -a tokens <<<"$initrd_line"
-  [[ "${tokens[0]}" == "initrd" || "${tokens[0]}" == "initrdefi" ]] || die "unexpected loopback initrd command"
-  ((${#tokens[@]} >= 2)) || die "loopback initrd command is incomplete"
+  if ((copytoram_count == 0 && initramfs_options_count == 0)); then
+    ISO_BOOT_MODE="legacy"
+    ISO_COPYTORAM="y"
+    ISO_INITRAMFS_OPTIONS=""
+  else
+    ((copytoram_count == 1)) || die "signed ISO repeats or omits copytoram"
+    ((initramfs_options_count == 1)) || die "signed ISO repeats or omits initramfs_options"
+    [[ "$copytoram" == "n" ]] ||
+      die "newer signed ISO must pin copytoram=n (found copytoram=$copytoram)"
+    [[ "$initramfs_options" == "size=90%" ]] ||
+      die "newer signed ISO must pin initramfs_options=size=90% (found $initramfs_options)"
+    ISO_BOOT_MODE="streaming"
+    ISO_COPYTORAM="n"
+    ISO_INITRAMFS_OPTIONS="size=90%"
+  fi
+
+  KERNEL_PATH=""
   INITRD_PATHS=()
-  for token in "${tokens[@]:1}"; do
-    safe_iso_path "$token" || die "unsafe initrd path in signed ISO: $token"
-    [[ -f "$ISO_MOUNT$token" ]] || die "initrd is missing from signed ISO: $token"
-    INITRD_PATHS+=("$token")
-  done
+  ISO_DEFAULT_KERNEL_PATH=""
+  ISO_DEFAULT_INITRD_PATHS=()
+  ISO_T2_KERNEL_PATH=""
+  ISO_T2_INITRD_PATHS=()
+  ISO_LIVE_KERNEL=""
+  ISO_T2_KERNEL=""
+  ISO_KERNEL_BRANCHES=()
+  ISO_HAS_T2_BRANCH=0
 
-  root_image="$(find "$ISO_MOUNT/$basedir" -type f \( -name 'airootfs.sfs' -o -name 'airootfs.erofs' \) -printf '%s\t%p\n' 2>/dev/null | sort -nr | head -n 1)"
-  [[ -n "$root_image" ]] || die "could not find the live root image under /$basedir"
-  ROOT_IMAGE_BYTES="${root_image%%$'\t'*}"
-  [[ "$ROOT_IMAGE_BYTES" =~ ^[0-9]+$ && "$ROOT_IMAGE_BYTES" -gt 0 ]] || die "invalid live root image size"
+  has_grammar=0
+  if parse_live_boot_grammar "$config" "$arch"; then
+    has_grammar=1
+  else
+    has_grammar=0
+  fi
+
+  if [[ "$kernel_suffix" == "\${live_kernel}" ]]; then
+    ((has_grammar == 1)) || die "signed ISO kernel uses \${live_kernel} without its live_kernel/live_initrd definitions"
+    ((live_call_count == 1 && initrd_count == 0)) ||
+      die "variable live kernel must pair with live_initrd in the signed ISO"
+    ((ISO_HAS_T2_BRANCH == 1)) || die "signed ISO lacks the linux-t2 live_initrd branch"
+    KERNEL_PATH="$ISO_DEFAULT_KERNEL_PATH"
+    INITRD_PATHS=("${ISO_DEFAULT_INITRD_PATHS[@]}")
+  elif [[ "$kernel_suffix" == *\$* || "$kernel_suffix" == *\{* || "$kernel_suffix" == *\}* ]]; then
+    die "unsupported variable kernel path in signed ISO: $kernel_token"
+  else
+    ((has_grammar == 0)) || die "signed ISO defines live_kernel/live_initrd but the target entry does not use them"
+    ((live_call_count == 0 && initrd_count == 1)) ||
+      die "literal kernel must pair with a literal initrd in the signed ISO"
+    KERNEL_PATH="/arch/boot/$arch/vmlinuz-$kernel_suffix"
+    ISO_KERNEL_BRANCHES=("literal")
+  fi
+  safe_iso_path "$KERNEL_PATH" || die "unsafe kernel path in signed ISO: $KERNEL_PATH"
+  require_iso_file "$KERNEL_PATH" "kernel"
+  [[ "$(iso_file_size "$KERNEL_PATH" "kernel")" -gt 0 ]]
+
+  if ((has_grammar == 1)); then
+    require_iso_file "$ISO_DEFAULT_KERNEL_PATH" "default kernel"
+    require_iso_file "${ISO_DEFAULT_INITRD_PATHS[0]}" "default initrd"
+    [[ "$(iso_file_size "$ISO_DEFAULT_KERNEL_PATH" "default kernel")" -gt 0 ]]
+    [[ "$(iso_file_size "${ISO_DEFAULT_INITRD_PATHS[0]}" "default initrd")" -gt 0 ]]
+    if ((ISO_HAS_T2_BRANCH == 1)); then
+      require_iso_file "$ISO_T2_KERNEL_PATH" "T2 kernel"
+      require_iso_file "${ISO_T2_INITRD_PATHS[0]}" "T2 initrd"
+      [[ "$(iso_file_size "$ISO_T2_KERNEL_PATH" "T2 kernel")" -gt 0 ]]
+      [[ "$(iso_file_size "${ISO_T2_INITRD_PATHS[0]}" "T2 initrd")" -gt 0 ]]
+    fi
+  fi
+
+  if ((initrd_count == 1)); then
+    IFS=' ' read -r -a initrd_tokens <<<"$initrd_line"
+    [[ "${initrd_tokens[0]}" == "initrd" || "${initrd_tokens[0]}" == "initrdefi" ]] ||
+      die "unexpected loopback initrd command"
+    ((${#initrd_tokens[@]} >= 2)) || die "loopback initrd command is incomplete"
+    INITRD_PATHS=()
+    for initrd_token in "${initrd_tokens[@]:1}"; do
+      safe_iso_path "$initrd_token" || die "unsafe initrd path in signed ISO: $initrd_token"
+      require_iso_file "$initrd_token" "initrd"
+      [[ "$(iso_file_size "$initrd_token" "initrd")" -gt 0 ]]
+      INITRD_PATHS+=("$initrd_token")
+    done
+  fi
+
+  validate_root_image_chain "$basedir" "$arch"
 }
-
 inspect_signed_iso() {
   ISO_MOUNT="$(mktemp -d "$STATE_DIR/iso-mount.XXXXXX")"
   mount -o loop,ro,nodev,nosuid,noexec -- "$STAGED_ISO" "$ISO_MOUNT"
   parse_loopback_config
+  log "release   ${ISO_RELEASE_NAME:-$(basename -- "$STAGED_ISO")}"
+  log "ISO mode  $ISO_BOOT_MODE (arch=$ISO_ARCH, kernel branch=${ISO_LIVE_KERNEL:-literal})"
+  log "live      $KERNEL_PATH + ${INITRD_PATHS[*]} (branches: ${ISO_KERNEL_BRANCHES[*]})"
+  if ((ISO_HAS_T2_BRANCH == 1)); then
+    log "T2 branch $ISO_T2_KERNEL on Apple SMBIOS: $ISO_T2_KERNEL_PATH + ${ISO_T2_INITRD_PATHS[*]}"
+  fi
+  if [[ -n "$ISO_ROOT_IMAGE_PATH" ]]; then
+    log "root      $ISO_ROOT_IMAGE_PATH ($ISO_ROOT_IMAGE_BYTES bytes, checksum $(basename -- "$ISO_ROOT_CHECKSUM_PATH"))"
+  else
+    log "root      $ISO_AIROOTFS_PATH ($ROOT_IMAGE_BYTES bytes; legacy no omarchy-root.sfs)"
+  fi
+  if [[ -n "$ISO_AIROOTFS_SHA512_PATH" ]]; then
+    log "checksums airootfs.sha512 verified"
+  fi
+  if [[ -n "$ISO_ROOT_CHECKSUM_PATH" ]]; then
+    log "checksums $ISO_ROOT_CHECKSUM_PATH chain verified"
+  fi
   umount -- "$ISO_MOUNT"
   rmdir -- "$ISO_MOUNT"
   ISO_MOUNT=""
 }
 
-check_ram() {
-  local mem_kib=""
+evaluate_ram_budget() {
+  local mem_kib="$1"
+  local available_kib="$2"
   local required_kib=""
   local mem_gib=""
   local required_gib=""
+  local mem_mib=""
+  local available_mib=""
+
+  [[ "$mem_kib" =~ ^[0-9]+$ ]] || die "internal error: invalid MemTotal value"
+  [[ "$available_kib" =~ ^[0-9]+$ ]] || die "internal error: invalid MemAvailable value"
+
+  case "$ISO_BOOT_MODE" in
+    legacy)
+      required_kib=$(((ROOT_IMAGE_BYTES + 1023) / 1024 + 2 * 1024 * 1024))
+      mem_gib="$(awk -v kib="$mem_kib" 'BEGIN { printf "%.1f", kib / 1024 / 1024 }')"
+      required_gib="$(awk -v kib="$required_kib" 'BEGIN { printf "%.1f", kib / 1024 / 1024 }')"
+      if ((mem_kib <= required_kib)); then
+        show_usb_candidates >&2
+        die "copy-to-RAM needs more than ${required_gib} GiB for this ISO; host has ${mem_gib} GiB. A USB drive cannot act as RAM. To create boot media instead, rerun with --usb /dev/disk/by-id/usb-DEVICE."
+      fi
+      log "RAM       ${mem_gib} GiB (copy-to-RAM minimum for this ISO: >${required_gib} GiB)"
+      ;;
+    streaming)
+      mem_mib=$((mem_kib / 1024))
+      available_mib=$((available_kib / 1024))
+      if ((mem_kib < STREAMING_INSTALL_MIB * 1024 || available_kib < STREAMING_PRETOUCH_MIB * 1024)); then
+        die "streaming live mode (copytoram=n) needs at least ${STREAMING_INSTALL_MIB} MiB total RAM and ${STREAMING_PRETOUCH_MIB} MiB available; host has ${mem_mib} MiB total and ${available_mib} MiB available. Close memory-heavy applications and retry."
+      fi
+      log "RAM       ${mem_mib} MiB total / ${available_mib} MiB available (streaming minimum: >=${STREAMING_INSTALL_MIB} MiB total, >=${STREAMING_PRETOUCH_MIB} MiB available)"
+      ;;
+    *)
+      die "internal error: invalid ISO boot mode for RAM check: ${ISO_BOOT_MODE:-unset}"
+      ;;
+  esac
+}
+
+check_ram() {
+  local mem_kib=""
+  local available_kib=""
 
   mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo)"
+  available_kib="$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo)"
   [[ "$mem_kib" =~ ^[0-9]+$ ]] || die "could not read total RAM"
-  required_kib=$(((ROOT_IMAGE_BYTES + 1023) / 1024 + 2 * 1024 * 1024))
-  mem_gib="$(awk -v kib="$mem_kib" 'BEGIN { printf "%.1f", kib / 1024 / 1024 }')"
-  required_gib="$(awk -v kib="$required_kib" 'BEGIN { printf "%.1f", kib / 1024 / 1024 }')"
-  if ((mem_kib <= required_kib)); then
-    show_usb_candidates >&2
-    die "copy-to-RAM needs more than ${required_gib} GiB for this ISO; host has ${mem_gib} GiB. A USB drive cannot act as RAM. To create boot media instead, rerun with --usb /dev/disk/by-id/usb-DEVICE."
-  fi
-  log "RAM       ${mem_gib} GiB (minimum for this ISO: >${required_gib} GiB)"
+  [[ "$available_kib" =~ ^[0-9]+$ ]] || die "could not read available RAM"
+  evaluate_ram_budget "$mem_kib" "$available_kib"
 }
 
 show_usb_candidates() {
@@ -1981,7 +2789,8 @@ verify_usb_device() {
   local holders=()
 
   VERIFIED_USB_DEVICE=""
-  [[ "$require_empty" == 0 || "$require_empty" == 1 ]] || die "internal error: invalid USB emptiness policy"
+  [[ "$require_empty" == 0 || "$require_empty" == 1 || "$require_empty" == 2 ]] ||
+    die "internal error: invalid USB emptiness policy"
   [[ "$requested" == /dev/disk/by-id/usb-* ]] || die "--usb requires a stable /dev/disk/by-id/usb-* whole-disk path"
   device="$(readlink -f -- "$requested")" || die "could not resolve USB target: $requested"
   [[ -b "$device" ]] || die "USB target is not a block device: $requested"
@@ -2071,6 +2880,27 @@ verify_usb_device() {
       [[ -z "${signatures//[[:space:]]/}" ]] ||
         die "USB target is not empty ($block_node contains an on-disk signature)"
     done
+  elif ((require_empty == 2)); then
+    # Recovery from a launcher-owned interrupted write: the marker and prefix
+    # hash are checked by the caller. Only a single whole disk with no
+    # filesystem and no partitions qualifies; unrelated partition tables or
+    # filesystem signatures are still refused.
+    ((${#block_nodes[@]} == 1)) ||
+      die "USB target has partitions or child devices; refusing partial-write recovery"
+    block_node="${block_nodes[0]}"
+    block_fstype="$(lsblk -dn -o FSTYPE -- "$block_node" 2>/dev/null)" ||
+      die "could not inspect filesystem signatures on $block_node"
+    [[ -z "$block_fstype" || "$block_fstype" == "iso9660" ]] ||
+      die "USB target is not empty ($block_node contains $block_fstype); refusing partial-write recovery"
+    signatures="$(wipefs --no-act --noheadings --output TYPE -- "$block_node" 2>/dev/null)" ||
+      die "could not inspect on-disk signatures on $block_node"
+    while IFS= read -r signature_type; do
+      [[ -n "$signature_type" ]] || continue
+      case "$signature_type" in
+        iso9660 | gpt | PMBR) ;;
+        *) die "USB target contains an unrelated on-disk signature ($signature_type); refusing partial-write recovery" ;;
+      esac
+    done <<<"$signatures"
   fi
 
   VERIFIED_USB_DEVICE="$device"
@@ -2099,6 +2929,192 @@ usb_identity_tuple() {
   printf '%s|%s|%s|%s|%s|%s|%s\n' \
     "$stable_path" "$stable_device" "$serial" "$id_path" "$sysfs_path" \
     "$device_number" "$device_bytes"
+}
+
+usb_partial_marker_file() {
+  printf '%s/usb-partial\n' "$STATE_DIR"
+}
+
+usb_marker_prefix_sha256() {
+  local path="$1"
+  local bytes="$2"
+  local length="$3"
+
+  head -c "$length" -- "$path" | sha256sum | awk '{ print $1 }'
+}
+
+validate_usb_alignment() {
+  local iso_bytes="$1"
+  local device="$2"
+  local logical_sector=""
+  local physical_sector=""
+
+  [[ "$iso_bytes" =~ ^[0-9]+$ && "$iso_bytes" -gt 0 ]] ||
+    die "could not validate USB alignment for an invalid ISO size"
+  logical_sector="$(blockdev --getss "$device" 2>/dev/null)" ||
+    die "could not read the selected USB device logical sector size: $device"
+  physical_sector="$(blockdev --getpbsz "$device" 2>/dev/null)" ||
+    die "could not read the selected USB device physical sector size: $device"
+  [[ "$logical_sector" =~ ^(512|2048|4096)$ ]] ||
+    die "refusing USB device with unsupported logical sector size (${logical_sector:-unknown}): $device"
+  [[ "$physical_sector" =~ ^(512|2048|4096)$ ]] ||
+    die "refusing USB device with unsupported physical sector size (${physical_sector:-unknown}): $device"
+  ((iso_bytes % logical_sector == 0)) ||
+    die "ISO size $iso_bytes bytes is not aligned to the USB logical sector size $logical_sector; refusing to write"
+  ((iso_bytes % physical_sector == 0)) ||
+    die "ISO size $iso_bytes bytes is not aligned to the USB physical sector size $physical_sector; refusing to write"
+  ((iso_bytes % 2048 == 0)) ||
+    die "ISO size $iso_bytes bytes is not aligned to ISO9660 logical sectors (2048 bytes); refusing to write"
+}
+
+load_usb_partial_marker() {
+  local marker="${USB_PARTIAL_MARKER_OVERRIDE:-$(usb_partial_marker_file)}"
+  local key=""
+  local value=""
+  local seen_version=0
+  local seen_identity=0
+  local seen_iso_sha256=0
+  local seen_iso_bytes=0
+  local seen_prefix=0
+
+  USB_PARTIAL_MARKER_PRESENT=0
+  USB_PARTIAL_MARKER_IDENTITY=""
+  USB_PARTIAL_MARKER_ISO_SHA256=""
+  USB_PARTIAL_MARKER_ISO_BYTES=""
+  USB_PARTIAL_MARKER_PREFIX_SHA256=""
+  [[ -e "$marker" || -L "$marker" ]] || return 0
+  [[ -f "$marker" && ! -L "$marker" ]] ||
+    die "USB partial-write marker must be a regular non-symlink file: $marker"
+  [[ "$(stat -c '%u:%a' -- "$marker")" == "0:600" ]] ||
+    die "USB partial-write marker must be root-owned mode 0600: $marker"
+  while IFS='=' read -r key value; do
+    [[ -n "$key" && -n "$value" ]] ||
+      die "USB partial-write marker contains an empty key or value"
+    case "$key" in
+      version)
+        ((seen_version == 0)) || die "USB partial-write marker repeats version"
+        [[ "$value" == "1" ]] || die "USB partial-write marker has an unsupported version"
+        seen_version=1
+        ;;
+      identity)
+        ((seen_identity == 0)) || die "USB partial-write marker repeats identity"
+        [[ "$value" != *$'\n'* ]] || die "USB partial-write marker has an unsafe identity"
+        USB_PARTIAL_MARKER_IDENTITY="$value"
+        seen_identity=1
+        ;;
+      iso_sha256)
+        ((seen_iso_sha256 == 0)) || die "USB partial-write marker repeats iso_sha256"
+        [[ "$value" =~ ^[a-f0-9]{64}$ ]] || die "USB partial-write marker has an invalid ISO SHA-256"
+        USB_PARTIAL_MARKER_ISO_SHA256="$value"
+        seen_iso_sha256=1
+        ;;
+      iso_bytes)
+        ((seen_iso_bytes == 0)) || die "USB partial-write marker repeats iso_bytes"
+        [[ "$value" =~ ^[0-9]+$ && "$value" -gt 0 ]] ||
+          die "USB partial-write marker has an invalid ISO size"
+        USB_PARTIAL_MARKER_ISO_BYTES="$value"
+        seen_iso_bytes=1
+        ;;
+      original_prefix_sha256)
+        ((seen_prefix == 0)) || die "USB partial-write marker repeats original_prefix_sha256"
+        [[ "$value" =~ ^[a-f0-9]{64}$ ]] ||
+          die "USB partial-write marker has an invalid original prefix SHA-256"
+        USB_PARTIAL_MARKER_PREFIX_SHA256="$value"
+        seen_prefix=1
+        ;;
+      *) die "USB partial-write marker contains an unknown key: $key" ;;
+    esac
+  done <"$marker"
+  ((seen_version == 1 && seen_identity == 1 && seen_iso_sha256 == 1 && \
+  seen_iso_bytes == 1 && seen_prefix == 1)) ||
+    die "USB partial-write marker is incomplete"
+  USB_PARTIAL_MARKER_PRESENT=1
+}
+
+write_usb_partial_marker() {
+  local identity="$1"
+  local iso_sha256="$2"
+  local iso_bytes="$3"
+  local original_prefix_sha256="$4"
+  local marker=""
+  local marker_temp=""
+
+  marker="$(usb_partial_marker_file)"
+  marker_temp="$(mktemp "$STATE_DIR/usb-partial.XXXXXX")" ||
+    die "could not create a USB partial-write ownership marker"
+  TEMP_PATHS+=("$marker_temp")
+  {
+    printf 'version=1\n'
+    printf 'identity=%s\n' "$identity"
+    printf 'iso_sha256=%s\n' "$iso_sha256"
+    printf 'iso_bytes=%s\n' "$iso_bytes"
+    printf 'original_prefix_sha256=%s\n' "$original_prefix_sha256"
+  } >"$marker_temp" || die "could not write the USB partial-write ownership marker"
+  chmod 0600 -- "$marker_temp" || die "could not secure the USB partial-write ownership marker"
+  sync -f "$marker_temp" || die "could not durably write the USB partial-write ownership marker"
+  mv -fT -- "$marker_temp" "$marker" ||
+    die "could not publish the USB partial-write ownership marker"
+  sync -f "$STATE_DIR" ||
+    die "could not durably publish the USB partial-write ownership marker"
+  USB_PARTIAL_MARKER_PATH="$marker"
+}
+
+remove_usb_partial_marker() {
+  local marker=""
+
+  marker="${USB_PARTIAL_MARKER_OVERRIDE:-$(usb_partial_marker_file)}"
+  [[ -e "$marker" || -L "$marker" ]] || {
+    USB_PARTIAL_MARKER_PATH=""
+    return 0
+  }
+  [[ -f "$marker" && ! -L "$marker" && "$(stat -c '%u:%a' -- "$marker")" == "0:600" ]] ||
+    die "USB write completed, but an unsafe partial-write marker was left untouched: $marker"
+  rm -f -- "$marker" || die "USB write completed, but the partial-write marker could not be removed"
+  sync -f "$STATE_DIR" ||
+    die "USB write completed, but partial-write marker removal could not be durably synced"
+  USB_PARTIAL_MARKER_PATH=""
+}
+
+check_usb_partial_ownership() {
+  local device=""
+  local iso_bytes=""
+  local prefix_bytes=""
+  local current_prefix_sha256=""
+  local iso_prefix_sha256=""
+
+  USB_OWNED_PARTIAL_RECOVERY=0
+  load_usb_partial_marker
+  ((USB_PARTIAL_MARKER_PRESENT == 1)) || return 0
+  [[ "$USB_PARTIAL_MARKER_ISO_SHA256" == "$ISO_SHA256" ]] ||
+    die "an unresolved partial USB write exists for a different ISO; rerun with that ISO or resolve the marked device first"
+  iso_bytes="$(stat -c '%s' -- "$STAGED_ISO")" || die "could not read staged ISO size"
+  [[ "$USB_PARTIAL_MARKER_ISO_BYTES" == "$iso_bytes" ]] ||
+    die "an unresolved partial USB write exists for an ISO of a different size"
+  [[ "$USB_PARTIAL_MARKER_IDENTITY" == "$USB_DEVICE|"* ]] ||
+    die "an unresolved partial USB write exists for a different device: ${USB_PARTIAL_MARKER_IDENTITY%%|*}"
+  USB_OWNED_PARTIAL_RECOVERY=1
+}
+
+verify_usb_partial_media() {
+  local identity="$1"
+  local device="$2"
+  local iso_bytes=""
+  local prefix_bytes=""
+  local current_prefix_sha256=""
+  local iso_prefix_sha256=""
+
+  ((USB_OWNED_PARTIAL_RECOVERY == 1)) || return 0
+  [[ "$identity" == "$USB_PARTIAL_MARKER_IDENTITY" ]] ||
+    die "the USB partial-write ownership marker does not match the selected device identity"
+  iso_bytes="$(stat -c '%s' -- "$STAGED_ISO")" || die "could not read staged ISO size"
+  prefix_bytes=$((iso_bytes < 1048576 ? iso_bytes : 1048576))
+  current_prefix_sha256="$(usb_marker_prefix_sha256 "$device" "$iso_bytes" "$prefix_bytes")" ||
+    die "could not read the selected USB media prefix for partial-write recovery"
+  iso_prefix_sha256="$(usb_marker_prefix_sha256 "$STAGED_ISO" "$iso_bytes" "$prefix_bytes")" ||
+    die "could not read the staged ISO prefix for partial-write recovery"
+  [[ "$current_prefix_sha256" == "$iso_prefix_sha256" ||
+    "$current_prefix_sha256" == "$USB_PARTIAL_MARKER_PREFIX_SHA256" ]] ||
+    die "the selected USB media no longer matches its owned partial-write marker; refusing to overwrite unrelated media"
 }
 
 confirm_usb_write() {
@@ -2140,15 +3156,26 @@ write_usb_media() {
   local fd_path=""
   local fd_device_number=""
   local selected_device_number=""
+  local require_empty=1
+  local prefix_bytes=""
+  local original_prefix_sha256=""
 
   need blockdev
   need dd
   need head
   need wipefs
 
-  verify_usb_device "$USB_DEVICE" 1
+  check_usb_partial_ownership
+  if ((USB_OWNED_PARTIAL_RECOVERY == 1)); then
+    require_empty=2
+    warn "recovering a launcher-owned interrupted USB write for $USB_DEVICE; unrelated media will still be refused"
+  fi
+  verify_usb_device "$USB_DEVICE" "$require_empty"
   device="$VERIFIED_USB_DEVICE"
   identity_before="$(usb_identity_tuple "$USB_DEVICE" "$device")" || die "could not record the selected USB identity"
+  if ((USB_OWNED_PARTIAL_RECOVERY == 1)); then
+    verify_usb_partial_media "$identity_before" "$device"
+  fi
   usb_properties="$(udevadm info --query=property --name "$device" 2>/dev/null)" || die "could not reread selected USB identity"
   serial="$(awk -F= '$1 == "ID_SERIAL_SHORT" { print $2; exit }' <<<"$usb_properties")"
   description="$(lsblk -dn -o SIZE,MODEL,TRAN -- "$device" 2>/dev/null | tr -cd '[:print:]' | cut -c 1-120)" ||
@@ -2158,13 +3185,17 @@ write_usb_media() {
   device_bytes="$(blockdev --getsize64 "$device")" || die "could not read selected USB size"
   [[ "$iso_bytes" =~ ^[0-9]+$ && "$device_bytes" =~ ^[0-9]+$ ]] || die "could not determine ISO or USB size"
   ((device_bytes >= iso_bytes)) || die "USB device is smaller than the verified ISO"
+  validate_usb_alignment "$iso_bytes" "$device"
 
   confirm_usb_write "$device" "$description"
 
-  verify_usb_device "$USB_DEVICE" 1
+  verify_usb_device "$USB_DEVICE" "$require_empty"
   device="$VERIFIED_USB_DEVICE"
   identity_after="$(usb_identity_tuple "$USB_DEVICE" "$device")" || die "could not revalidate selected USB identity"
   [[ "$identity_after" == "$identity_before" ]] || die "USB device identity changed before the write"
+  if ((USB_OWNED_PARTIAL_RECOVERY == 1)); then
+    verify_usb_partial_media "$identity_after" "$device"
+  fi
 
   exec {USB_LOCK_FD}<>"$device"
   flock -n "$USB_LOCK_FD" || die "USB device is busy: $device"
@@ -2177,6 +3208,13 @@ write_usb_media() {
     die "USB capacity changed while acquiring the write lock"
   identity_after="$(usb_identity_tuple "$USB_DEVICE" "$device")" || die "could not validate locked USB identity"
   [[ "$identity_after" == "$identity_before" ]] || die "USB identity changed while acquiring the write lock"
+  if ((USB_OWNED_PARTIAL_RECOVERY == 1)); then
+    verify_usb_partial_media "$identity_after" "$fd_path"
+  fi
+  prefix_bytes=$((iso_bytes < 1048576 ? iso_bytes : 1048576))
+  original_prefix_sha256="$(usb_marker_prefix_sha256 "$fd_path" "$iso_bytes" "$prefix_bytes")" ||
+    die "could not fingerprint the USB media prefix before writing"
+  write_usb_partial_marker "$identity_after" "$ISO_SHA256" "$iso_bytes" "$original_prefix_sha256"
   USB_WRITE_STARTED=1
   log "writing verified ISO to $device"
   dd if="$STAGED_ISO" of="$fd_path" bs=4M iflag=fullblock conv=fsync status=progress
@@ -2187,6 +3225,7 @@ write_usb_media() {
   [[ "$written_sha256" == "$ISO_SHA256" ]] || die "USB read-back verification failed; do not boot this device"
   identity_after="$(usb_identity_tuple "$USB_DEVICE" "$device")" || die "USB identity disappeared during read-back verification"
   [[ "$identity_after" == "$identity_before" ]] || die "USB identity changed during read-back verification"
+  remove_usb_partial_marker
   USB_WRITE_COMPLETE=1
 
   log "verified  USB bytes match SHA-256 $ISO_SHA256"
@@ -2280,6 +3319,109 @@ inspect_iso_storage() {
   safe_iso_path "$INITRAMFS_ISO_PATH" || die "unsafe initramfs ISO path: $INITRAMFS_ISO_PATH"
   log "storage   $source ($filesystem, FSROOT=$filesystem_root)"
   log "GRUB ISO  UUID=$GRUB_FS_UUID:$GRUB_ISO_PATH"
+  ISO_STORAGE_SOURCE="$source"
+}
+
+iso_disk_backing() {
+  local source="${1:-}"
+  local device=""
+  local parent_output=""
+  local parents=()
+  local parent=""
+  local device_type=""
+  local seen=""
+
+  source="${source%%\[*}"
+  [[ -n "$source" ]] || return 1
+  device="$(readlink -f -- "$source" 2>/dev/null)" || return 1
+  [[ -b "$device" ]] || return 1
+  seen="$device"
+  while true; do
+    parent_output="$(lsblk -dno PKNAME -- "$device")" || return 1
+    mapfile -t parents < <(awk '
+      {
+        sub(/^[[:space:]]+/, "", $0)
+        sub(/[[:space:]]+$/, "", $0)
+        if ($0 != "") print
+      }
+    ' <<<"$parent_output")
+    ((${#parents[@]} <= 1)) || return 1
+    parent="${parents[0]-}"
+    [[ -n "$parent" ]] || break
+    [[ "$parent" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+    device="/dev/$parent"
+    [[ "$seen" != *":$device" && "$seen" != "$device" ]] || return 1
+    seen="$seen:$device"
+  done
+  device_type="$(lsblk -dno TYPE -- "$device")" || return 1
+  [[ "$device_type" == "disk" ]] || return 1
+  printf '%s\n' "$device"
+}
+
+install_disk_candidates() {
+  local exclude="${1:-}"
+  local sysfs_root="${2:-/sys/block}"
+  local name=""
+  local type=""
+  local size=""
+  local removable=""
+  local transport=""
+  local number=0
+  local external=0
+  local disk_table=""
+  local mmc_type=""
+  local candidates=()
+
+  disk_table="$(lsblk -dbpno NAME,TYPE,SIZE,RM,TRAN 2>/dev/null)" ||
+    die "could not enumerate install target disks"
+  while IFS=$' \t' read -r name type size removable transport; do
+    [[ -n "$name" ]] || continue
+    number=$((number + 1))
+    [[ "$type" == "disk" ]] || continue
+    [[ "$size" =~ ^[0-9]+$ && "$size" -gt 0 ]] || continue
+    [[ "$name" != "$exclude" ]] || continue
+    [[ "$name" =~ ^/dev/(sd|hd|vd|nvme|mmcblk|xv) ]] || continue
+    [[ "$name" =~ ^/dev/mmcblk[0-9]+(boot[0-9]+|rpmb)$ ]] && continue
+    external=0
+    if [[ "$removable" == "1" || "$transport" == "usb" ]]; then
+      external=1
+    elif [[ -r "$sysfs_root/${name##*/}/device/type" ]]; then
+      mmc_type="$(cat -- "$sysfs_root/${name##*/}/device/type" 2>/dev/null || true)"
+      [[ "$mmc_type" == "SD" ]] && external=1
+    fi
+    candidates+=("$(printf '%s\t%06d\t%s' "$external" "$number" "$name")")
+  done <<<"$disk_table"
+  ((${#candidates[@]} == 0)) || printf '%s\n' "${candidates[@]}" |
+    sort -k1,1n -k2,2n | cut -f3
+}
+
+require_streaming_target_disk() {
+  local staging_disk=""
+  local target_candidates=""
+
+  [[ "$ISO_BOOT_MODE" == "streaming" ]] || return 0
+  staging_disk="$(iso_disk_backing "${ISO_STORAGE_SOURCE:-$STAGED_ISO}")" ||
+    die "streaming live mode (copytoram=n) could not resolve the whole disk backing the staged ISO; refusing to stage without proving the host disk is not the only installer target"
+  target_candidates="$(install_disk_candidates "$staging_disk")" || die "streaming live mode could not enumerate installer target disks"
+  if [[ -z "$target_candidates" ]]; then
+    warn "the staged ISO lives on $staging_disk. Streaming live mode (copytoram=n) keeps that filesystem mounted, and the official installer excludes the boot-medium disk from install targets. No separate eligible target disk is attached."
+    die "streaming live mode requires a separate target disk for installation; attach a second disk or use a USB target, then rerun. Refusing to stage an installer that would have no eligible install disk."
+  fi
+  log "targets   streaming mode excludes boot-medium disk $staging_disk; separate install target(s): $(printf '%s' "$target_candidates" | paste -sd' ' -)"
+}
+
+menu_linux_args() {
+  local copytoram="$1"
+  local initramfs_options="$2"
+  local finished=()
+
+  finished=("${ISO_KERNEL_ARGS[@]}")
+  finished+=("img_dev=UUID=$GRUB_FS_UUID" "img_loop=$INITRAMFS_ISO_PATH")
+  [[ -z "$INITRAMFS_IMG_FLAGS" ]] || finished+=("$INITRAMFS_IMG_FLAGS")
+  finished+=("earlymodules=loop")
+  [[ -z "$copytoram" ]] || finished+=("copytoram=$copytoram")
+  [[ -z "$initramfs_options" ]] || finished+=("initramfs_options=$initramfs_options")
+  printf '%s\n' "${finished[@]}"
 }
 
 emit_menuentry() {
@@ -2288,10 +3430,9 @@ emit_menuentry() {
   local path=""
   local kernel_args=()
 
-  kernel_args=("${ISO_KERNEL_ARGS[@]}")
-  kernel_args+=("img_dev=UUID=$GRUB_FS_UUID" "img_loop=$INITRAMFS_ISO_PATH")
-  [[ -z "$INITRAMFS_IMG_FLAGS" ]] || kernel_args+=("$INITRAMFS_IMG_FLAGS")
-  kernel_args+=("earlymodules=loop" "copytoram=y")
+  [[ -n "$KERNEL_PATH" && ${#INITRD_PATHS[@]} -gt 0 ]] ||
+    die "internal error: cannot render menu entry without a parsed kernel and initrd"
+  mapfile -t kernel_args < <(menu_linux_args "$ISO_COPYTORAM" "$ISO_INITRAMFS_OPTIONS")
   for path in "${INITRD_PATHS[@]}"; do
     initrd_args+=("(loop)$path")
   done
@@ -2487,6 +3628,65 @@ verify_installed_entry() {
   "$GRUB_SCRIPT_CHECK" "$GRUB_CONFIG" >/dev/null || die "generated GRUB config fails grub-script-check"
 }
 
+snapshot_manifest_for_transaction() {
+  local state_dir="$STATE_DIR"
+  local manifest="$state_dir/manifest"
+
+  MANIFEST_TRANSACTION_ACTIVE=0
+  PREVIOUS_MANIFEST_EXISTED=0
+  PREVIOUS_MANIFEST_BACKUP=""
+  [[ -e "$manifest" || -L "$manifest" ]] || {
+    MANIFEST_TRANSACTION_ACTIVE=1
+    return 0
+  }
+  [[ -f "$manifest" && ! -L "$manifest" && "$(stat -c '%u:%a' -- "$manifest")" == "0:600" ]] ||
+    die "existing rollback manifest is unsafe; refusing to replace it: $manifest"
+  PREVIOUS_MANIFEST_BACKUP="$(mktemp "$state_dir/previous-manifest.XXXXXX")" ||
+    die "could not back up the existing rollback manifest"
+  TEMP_PATHS+=("$PREVIOUS_MANIFEST_BACKUP")
+  cp --preserve=mode,ownership,timestamps -- "$manifest" "$PREVIOUS_MANIFEST_BACKUP" ||
+    die "could not back up the existing rollback manifest"
+  sync -f "$PREVIOUS_MANIFEST_BACKUP" || die "could not durably back up the existing rollback manifest"
+  PREVIOUS_MANIFEST_EXISTED=1
+  MANIFEST_TRANSACTION_ACTIVE=1
+}
+
+restore_manifest_after_failure() {
+  local state_dir="$STATE_DIR"
+  local manifest="$state_dir/manifest"
+  local restore_temp=""
+
+  [[ "$MANIFEST_TRANSACTION_ACTIVE" == 1 ]] || return 0
+  if ((PREVIOUS_MANIFEST_EXISTED == 1)); then
+    [[ -n "$PREVIOUS_MANIFEST_BACKUP" && -f "$PREVIOUS_MANIFEST_BACKUP" && ! -L "$PREVIOUS_MANIFEST_BACKUP" ]] ||
+      return 1
+    restore_temp="$(mktemp "$state_dir/manifest.XXXXXX")" || return 1
+    TEMP_PATHS+=("$restore_temp")
+    chmod 0600 "$restore_temp" || return 1
+    cp --preserve=mode,ownership,timestamps -- "$PREVIOUS_MANIFEST_BACKUP" "$restore_temp" || return 1
+    mv -fT -- "$restore_temp" "$manifest" || return 1
+    sync -f "$manifest" || return 1
+    sync -f "$state_dir" || return 1
+  else
+    rm -f -- "$manifest" || return 1
+    sync -f "$state_dir" || return 1
+  fi
+  rm -f -- "$PREVIOUS_MANIFEST_BACKUP" || true
+  PREVIOUS_MANIFEST_BACKUP=""
+  PREVIOUS_MANIFEST_EXISTED=0
+  MANIFEST_TRANSACTION_ACTIVE=0
+}
+
+commit_manifest_transaction() {
+  local backup_path="$PREVIOUS_MANIFEST_BACKUP"
+
+  [[ "$MANIFEST_TRANSACTION_ACTIVE" == 1 ]] || return 0
+  MANIFEST_TRANSACTION_ACTIVE=0
+  PREVIOUS_MANIFEST_BACKUP=""
+  PREVIOUS_MANIFEST_EXISTED=0
+  [[ -z "$backup_path" ]] || rm -f -- "$backup_path" || warn "could not remove the temporary manifest backup"
+}
+
 write_manifest() {
   local manifest_temp=""
   local manifest="$STATE_DIR/manifest"
@@ -2640,16 +3840,19 @@ preflight_rollback() {
 restore_entry_after_failure() {
   local previous="$1"
   local restore_temp=""
+  local script_dir=""
 
+  script_dir="$(dirname -- "$GRUB_SCRIPT")"
+  [[ -d "$script_dir" && ! -L "$script_dir" ]] || return 1
   if [[ -n "$previous" && -f "$previous" ]]; then
-    restore_temp="$(mktemp /etc/grub.d/.40_omarchy.restore.XXXXXX)" || return 1
+    restore_temp="$(mktemp "$script_dir/.40_omarchy.restore.XXXXXX")" || return 1
     TEMP_PATHS+=("$restore_temp")
     install -o root -g root -m 0755 -- "$previous" "$restore_temp" || return 1
     mv -fT -- "$restore_temp" "$GRUB_SCRIPT" || return 1
   else
     rm -f -- "$GRUB_SCRIPT" || return 1
   fi
-  sync -f /etc/grub.d
+  sync -f "$script_dir"
 }
 
 defer_boot_transaction_signals() {
@@ -2678,6 +3881,9 @@ install_grub_entry() {
   local script_temp=""
   local previous=""
   local existing_count=""
+  local resolved_config="$GRUB_CONFIG"
+  local resolved_env="$GRUB_ENV"
+  local script_dir=""
 
   require_no_oneshot
   existing_count="$(managed_entry_count "$GRUB_CONFIG")" || die "could not inspect the active GRUB config"
@@ -2690,7 +3896,16 @@ install_grub_entry() {
     cp --preserve=mode,ownership,timestamps -- "$GRUB_SCRIPT" "$previous" ||
       die "could not back up the managed GRUB generator"
   elif ((existing_count != 0)); then
-    die "GRUB config already contains an $ENTRY_ID menu ID not owned by this project"
+    # A previous transaction may have removed the owned generator without
+    # finishing GRUB regeneration. Allow recovery only when the recorded
+    # manifest proves this launcher owns the exact active config/environment.
+    load_rollback_manifest ||
+      die "GRUB config already contains an $ENTRY_ID menu ID not owned by this project"
+    validate_rollback_manifest_config
+    [[ "$GRUB_CONFIG" == "$resolved_config" && "$GRUB_ENV" == "$resolved_env" ]] ||
+      die "GRUB config contains an $ENTRY_ID menu ID but the rollback manifest names a different config/environment"
+    ((existing_count == 1)) || die "GRUB config already contains duplicate $ENTRY_ID menu IDs"
+    log "recovering a previously staged managed entry whose generator is absent"
   fi
 
   menu_temp="$(mktemp "$STATE_DIR/menuentry.XXXXXX.cfg")" || die "could not create temporary GRUB menu entry"
@@ -2698,7 +3913,11 @@ install_grub_entry() {
   emit_menuentry "$menu_temp"
   "$GRUB_SCRIPT_CHECK" "$menu_temp" >/dev/null || die "generated menu entry fails grub-script-check"
 
-  script_temp="$(mktemp /etc/grub.d/.40_omarchy.XXXXXX)" || die "could not create same-filesystem GRUB generator"
+  script_dir="$(dirname -- "$GRUB_SCRIPT")"
+  [[ -d "$script_dir" && ! -L "$script_dir" ]] ||
+    die "GRUB generator directory is unavailable: $script_dir"
+  script_temp="$(mktemp "$script_dir/.40_omarchy.XXXXXX")" ||
+    die "could not create same-filesystem GRUB generator"
   TEMP_PATHS+=("$script_temp")
   {
     printf '#!/bin/sh\n'
@@ -2712,12 +3931,15 @@ install_grub_entry() {
   chmod 0755 "$script_temp" || die "could not set GRUB generator permissions"
 
   # Publish the recovery coordinates durably before changing boot state. If
-  # anything below fails, rollback will never be directed by a stale manifest.
+  # anything below fails, cleanup restores the prior manifest (or retires a
+  # first-run manifest) so rollback is never directed by failed transaction
+  # state.
+  snapshot_manifest_for_transaction
   write_manifest
   require_no_oneshot
   revalidate_boot_targets
   defer_boot_transaction_signals
-  if ! mv -fT -- "$script_temp" "$GRUB_SCRIPT" || ! sync -f /etc/grub.d; then
+  if ! mv -fT -- "$script_temp" "$GRUB_SCRIPT" || ! sync -f "$script_dir"; then
     restore_entry_after_failure "$previous" || warn "URGENT: could not restore the previous GRUB generator"
     restore_signal_handlers
     die "could not atomically publish the managed GRUB generator"
@@ -2728,6 +3950,7 @@ install_grub_entry() {
     restore_signal_handlers
     die "GRUB generation or validation failed; the live config was never replaced and the previous generator was restored"
   fi
+  commit_manifest_transaction || warn "could not remove the temporary manifest backup"
   restore_signal_handlers
 }
 
@@ -2814,6 +4037,12 @@ rollback() {
   if [[ ! -e "$GRUB_SCRIPT" && ! -L "$GRUB_SCRIPT" ]]; then
     entry_count="$(managed_entry_count "$GRUB_CONFIG")" || die "could not inspect the active GRUB config during rollback"
     if [[ "$entry_count" != 0 ]]; then
+      if [[ -e "$STATE_DIR/manifest" || -L "$STATE_DIR/manifest" ]]; then
+        load_rollback_manifest || die "could not reload the rollback manifest before recovering the stale managed entry"
+        validate_rollback_manifest_config
+      else
+        die "the live GRUB config contains an $ENTRY_ID menu ID, but no rollback manifest proves this launcher owns it; refusing to regenerate or remove unrelated boot state"
+      fi
       log "managed generator is absent but the live GRUB config contains a stale entry; regenerating"
       defer_boot_transaction_signals
       if ! refresh_grub absent; then
@@ -2823,6 +4052,10 @@ rollback() {
       restore_signal_handlers
     else
       log "no managed GRUB script or live menu entry is installed"
+      if [[ -e "$STATE_DIR/manifest" || -L "$STATE_DIR/manifest" ]]; then
+        load_rollback_manifest || die "could not reload the rollback manifest before retiring it"
+        validate_rollback_manifest_config
+      fi
     fi
     retire_manifest
     log "verified  no $ENTRY_ID one-shot or menu entry remains"
@@ -2830,6 +4063,7 @@ rollback() {
     return 0
   fi
 
+  local script_dir=""
   is_owned_script "$GRUB_SCRIPT" || die "refusing to remove unrelated or unsafe file: $GRUB_SCRIPT"
   previous="$(mktemp "$STATE_DIR/rollback-script.XXXXXX")" || die "could not back up the managed GRUB generator for rollback"
   TEMP_PATHS+=("$previous")
@@ -2837,7 +4071,8 @@ rollback() {
     die "could not back up the managed GRUB generator for rollback"
   require_no_oneshot
   defer_boot_transaction_signals
-  if ! rm -f -- "$GRUB_SCRIPT" || ! sync -f /etc/grub.d; then
+  script_dir="$(dirname -- "$GRUB_SCRIPT")"
+  if ! rm -f -- "$GRUB_SCRIPT" || ! sync -f "$script_dir"; then
     restore_entry_after_failure "$previous" || warn "URGENT: could not restore the managed GRUB generator"
     restore_signal_handlers
     die "could not remove the managed GRUB generator"
@@ -2939,6 +4174,7 @@ main() {
   fi
   check_ram
   inspect_iso_storage
+  require_streaming_target_disk
   install_grub_entry
   verify_installed_entry
   show_disks

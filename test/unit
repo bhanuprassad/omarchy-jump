@@ -59,6 +59,88 @@ assert_failure() {
   pass
 }
 
+assert_root_ns_success() {
+  local description="$1"
+  local script="$2"
+  shift 2
+
+  assert_success "$description" unshare -r bash -c "$script" _ "$repo_root/omarchy-jump.sh" "$@"
+}
+
+assert_root_ns_failure() {
+  local description="$1"
+  local script="$2"
+  shift 2
+
+  assert_failure "$description" unshare -r bash -c "$script" _ "$repo_root/omarchy-jump.sh" "$@"
+}
+
+user_mount_namespace_available() {
+  unshare -rm bash -c '
+    mount -t tmpfs tmpfs /boot 2>/dev/null || exit 1
+    umount /boot
+  ' >/dev/null 2>&1
+}
+
+write_mock_grub_tools() {
+  local directory="$1"
+
+  cat >"$directory/editenv" <<'EOF'
+#!/bin/sh
+set -eu
+file=$1
+op=$2
+touch "$file"
+tmp="$file.tmp.$$"
+case "$op" in
+  list)
+    cat "$file"
+    ;;
+  unset)
+    grep -v "^$3=" "$file" >"$tmp" || true
+    mv -f "$tmp" "$file"
+    ;;
+  set)
+    key=${3%%=*}
+    grep -v "^$key=" "$file" >"$tmp" || true
+    printf '%s\n' "$3" >>"$tmp"
+    mv -f "$tmp" "$file"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+EOF
+  cat >"$directory/mkconfig" <<'EOF'
+#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o)
+      out=$2
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+{
+  printf 'set default=0\n'
+  if [ -e "$TEST_GRUB_SCRIPT" ]; then
+    printf "menuentry 'Omarchy installer (one time)' --id 'omarchy-jump' {\n  true\n}\n"
+  fi
+} >"$out"
+EOF
+  cat >"$directory/fail-mkconfig" <<'EOF'
+#!/bin/sh
+printf 'simulated grub-mkconfig failure\n' >&2
+exit 1
+EOF
+  chmod 0755 "$directory/editenv" "$directory/mkconfig" "$directory/fail-mkconfig"
+}
+
 test_option_parsing() {
   assert_success "valid local ISO options" bash -c '
     source "$1"
@@ -109,14 +191,104 @@ make_loopback_tree() {
   local malicious_argument="${2-}"
 
   mkdir -p "$root/boot/grub" "$root/arch/boot/x86_64" "$root/arch/x86_64"
-  : >"$root/arch/boot/x86_64/vmlinuz-linux-t2"
-  : >"$root/arch/boot/x86_64/initramfs-linux-t2.img"
+  printf 'kernel\n' >"$root/arch/boot/x86_64/vmlinuz-linux-t2"
+  printf 'initramfs\n' >"$root/arch/boot/x86_64/initramfs-linux-t2.img"
   printf 'fixture-root-image\n' >"$root/arch/x86_64/airootfs.sfs"
   printf '%s\n' \
+    '# Legacy 4.0.0-style loopback fixture' \
+    "default=archlinux" \
     "menuentry \"Omarchy (x86_64)\" --class arch --id 'archlinux' {" \
-    "  linux /arch/boot/x86_64/vmlinuz-linux-t2 archisobasedir=arch img_dev=UUID=fixture img_loop=\"\${iso_path}\" quiet $malicious_argument" \
+    "  set gfxpayload=keep" \
+    '  linux /arch/boot/x86_64/vmlinuz-linux-t2 archisobasedir=arch img_dev=UUID=${archiso_img_dev_uuid} img_loop="${iso_path}" quiet '"$malicious_argument" \
     "  initrd /arch/boot/x86_64/initramfs-linux-t2.img" \
+    "}" \
+    "menuentry 'System shutdown' --class shutdown {" \
+    "  halt" \
     "}" >"$root/boot/grub/loopback.cfg"
+}
+
+make_streaming_tree() {
+  local root="$1"
+
+  mkdir -p "$root/boot/grub" "$root/arch/boot/x86_64" "$root/arch/x86_64"
+  printf 'live-kernel\n' >"$root/arch/boot/x86_64/vmlinuz-linux-omarchy"
+  printf 't2-kernel\n' >"$root/arch/boot/x86_64/vmlinuz-linux-t2"
+  printf 'live-initrd\n' >"$root/arch/boot/x86_64/initramfs-linux-omarchy.img"
+  printf 't2-initrd\n' >"$root/arch/boot/x86_64/initramfs-linux-t2.img"
+  printf 'airootfs\n' >"$root/arch/x86_64/airootfs.sfs"
+  printf 'root-image\n' >"$root/arch/x86_64/omarchy-root.sfs"
+  printf 'layer-image\n' >"$root/arch/x86_64/omarchy-layer.intel-ptl-ipu7.tar.zst"
+  {
+    printf '%s  %s\n' "$(sha256sum "$root/arch/x86_64/omarchy-root.sfs" | awk '{ print $1 }')" omarchy-root.sfs
+    printf '%s  %s\n' "$(sha256sum "$root/arch/x86_64/omarchy-layer.intel-ptl-ipu7.tar.zst" | awk '{ print $1 }')" omarchy-layer.intel-ptl-ipu7.tar.zst
+  } >"$root/arch/x86_64/omarchy-root.sfs.sha256"
+  printf '%s  %s\n' "$(sha512sum "$root/arch/x86_64/airootfs.sfs" | awk '{ print $1 }')" airootfs.sfs \
+    >"$root/arch/x86_64/airootfs.sha512"
+  cat >"$root/boot/grub/loopback.cfg" <<'EOF'
+search --no-floppy --set=archiso_img_dev --file "${iso_path}"
+probe --set archiso_img_dev_uuid --fs-uuid "${archiso_img_dev}"
+source /boot/grub/theme.cfg
+default=archlinux
+timeout=0
+set live_kernel=linux-omarchy
+if [ -f '/arch/boot/x86_64/vmlinuz-linux-t2' ]; then
+    unset sys_vendor
+    if insmod smbios; then
+        if smbios --type 1 --get-string 4 --set sys_vendor; then
+            if [ "${sys_vendor}" == 'Apple Inc.' ]; then
+                set live_kernel=linux-t2
+            fi
+        fi
+    fi
+fi
+function live_initrd {
+    if [ "${live_kernel}" == 'linux-t2' ]; then
+        initrd /arch/boot/x86_64/initramfs-linux-t2.img
+    else
+        initrd /arch/boot/x86_64/initramfs-linux-omarchy.img
+    fi
+}
+menuentry "Install" --class arch --class gnu-linux --class gnu --class os --id 'archlinux' {
+    set gfxpayload=keep
+    linux /arch/boot/x86_64/vmlinuz-${live_kernel} archisobasedir=arch img_dev=UUID=${archiso_img_dev_uuid} img_loop="${iso_path}" copytoram=n initramfs_options=size=90% quiet loglevel=3 systemd.show_status=false rd.udev.log_level=3 vt.global_cursor_default=0 disablehooks=plymouth plymouth.enable=0 xe.enable_panel_replay=0 initramfs_async=0 intel_idle.states_off=0x3fc
+    live_initrd
+}
+menuentry "System shutdown" --class shutdown --class poweroff {
+    echo 'System shutting down...'
+    halt
+}
+EOF
+}
+
+make_aarch64_streaming_tree() {
+  local root="$1"
+
+  mkdir -p "$root/boot/grub" "$root/arch/boot/aarch64" "$root/arch/aarch64"
+  printf 'arm64-kernel\n' >"$root/arch/boot/aarch64/vmlinuz-linux-omarchy"
+  printf 'arm64-initrd\n' >"$root/arch/boot/aarch64/initramfs-linux-omarchy.img"
+  printf 'arm64-airootfs\n' >"$root/arch/aarch64/airootfs.sfs"
+  printf 'arm64-root-image\n' >"$root/arch/aarch64/omarchy-root.sfs"
+  printf '%s  %s\n' "$(sha256sum "$root/arch/aarch64/omarchy-root.sfs" | awk '{ print $1 }')" "omarchy-root.sfs" \
+    >"$root/arch/aarch64/omarchy-root.sfs.sha256"
+  printf '%s  %s\n' "$(sha512sum "$root/arch/aarch64/airootfs.sfs" | awk '{ print $1 }')" "airootfs.sfs" \
+    >"$root/arch/aarch64/airootfs.sha512"
+  cat >"$root/boot/grub/loopback.cfg" <<'EOF'
+search --no-floppy --set=archiso_img_dev --file "${iso_path}"
+probe --set archiso_img_dev_uuid --fs-uuid "${archiso_img_dev}"
+source /boot/grub/theme.cfg
+default=archlinux
+timeout=0
+menuentry "Install" --class arch --class gnu-linux --class gnu --class os --id 'archlinux' {
+    set gfxpayload=keep
+    linux /arch/boot/aarch64/vmlinuz-linux-omarchy archisobasedir=arch img_dev=UUID=${archiso_img_dev_uuid} img_loop="${iso_path}" copytoram=n initramfs_options=size=90% quiet console=tty0
+    initrd /arch/boot/aarch64/initramfs-linux-omarchy.img
+}
+menuentry "RTX Spark recovery shell" --class arch --class gnu-linux --class gnu --class os --id 'n1x-recovery' {
+    set gfxpayload=keep
+    linux /arch/boot/aarch64/vmlinuz-linux-omarchy archisobasedir=arch img_dev=UUID=${archiso_img_dev_uuid} img_loop="${iso_path}" copytoram=n initramfs_options=size=90% console=tty0
+    initrd /arch/boot/aarch64/initramfs-linux-omarchy.img
+}
+EOF
 }
 
 test_loopback_parser() {
@@ -126,11 +298,15 @@ test_loopback_parser() {
   make_loopback_tree "$fixture_root"
   ISO_MOUNT="$fixture_root"
   parse_loopback_config
+  assert_equal "legacy" "$ISO_BOOT_MODE" "legacy loopback mode"
+  assert_equal "y" "$ISO_COPYTORAM" "legacy copy-to-RAM flag"
+  assert_equal "" "$ISO_INITRAMFS_OPTIONS" "legacy initramfs options"
   assert_equal "/arch/boot/x86_64/vmlinuz-linux-t2" "$KERNEL_PATH" "kernel path"
   assert_equal "/arch/boot/x86_64/initramfs-linux-t2.img" "${INITRD_PATHS[0]}" "initrd path"
   assert_equal "archisobasedir=arch" "${ISO_KERNEL_ARGS[0]}" "upstream basedir retained"
   assert_equal "quiet" "${ISO_KERNEL_ARGS[1]}" "safe upstream argument retained"
   assert_equal "19" "$ROOT_IMAGE_BYTES" "root image size"
+  assert_equal "" "$ISO_ROOT_IMAGE_PATH" "legacy root image absent"
   ISO_MOUNT=""
   rm -rf -- "$fixture_root"
 
@@ -142,6 +318,172 @@ test_loopback_parser() {
     parse_loopback_config
   ' _ "$repo_root/omarchy-jump.sh" "$fixture_root"
   rm -rf -- "$fixture_root"
+
+  fixture_root="$(mktemp -d)"
+  make_streaming_tree "$fixture_root"
+  assert_success "streaming 4.6.1-style loopback grammar and root checksum chain" bash -c '
+    set -euo pipefail
+    source "$1"
+    ISO_MOUNT="$2"
+    parse_loopback_config
+    [[ $ISO_BOOT_MODE == streaming ]]
+    [[ $ISO_COPYTORAM == n ]]
+    [[ $ISO_INITRAMFS_OPTIONS == "size=90%" ]]
+    [[ $ISO_ARCH == x86_64 ]]
+    [[ $ISO_LIVE_KERNEL == linux-omarchy ]]
+    [[ $ISO_T2_KERNEL == linux-t2 ]]
+    [[ $ISO_HAS_T2_BRANCH == 1 ]]
+    [[ $KERNEL_PATH == /arch/boot/x86_64/vmlinuz-linux-omarchy ]]
+    [[ ${INITRD_PATHS[0]} == /arch/boot/x86_64/initramfs-linux-omarchy.img ]]
+    [[ $ISO_T2_KERNEL_PATH == /arch/boot/x86_64/vmlinuz-linux-t2 ]]
+    [[ ${ISO_T2_INITRD_PATHS[0]} == /arch/boot/x86_64/initramfs-linux-t2.img ]]
+    [[ $ISO_ROOT_IMAGE_PATH == /arch/x86_64/omarchy-root.sfs ]]
+    [[ $ISO_ROOT_CHECKSUM_PATH == /arch/x86_64/omarchy-root.sfs.sha256 ]]
+    [[ $ISO_AIROOTFS_SHA512_PATH == /arch/x86_64/airootfs.sha512 ]]
+    [[ ${ISO_KERNEL_ARGS[*]} == *"loglevel=3"* ]]
+    [[ ${ISO_KERNEL_ARGS[*]} != *"copytoram"* && ${ISO_KERNEL_ARGS[*]} != *"initramfs_options"* ]]
+  ' _ "$repo_root/omarchy-jump.sh" "$fixture_root"
+  rm -rf -- "$fixture_root"
+
+  fixture_root="$(mktemp -d)"
+  make_aarch64_streaming_tree "$fixture_root"
+  assert_success "aarch64 literal kernel and initrd streaming loopback" bash -c '
+    set -euo pipefail
+    source "$1"
+    ISO_MOUNT="$2"
+    parse_loopback_config
+    [[ $ISO_BOOT_MODE == streaming ]]
+    [[ $ISO_COPYTORAM == n ]]
+    [[ $ISO_INITRAMFS_OPTIONS == "size=90%" ]]
+    [[ $ISO_ARCH == aarch64 ]]
+    [[ $ISO_LIVE_KERNEL == "" ]]
+    [[ $ISO_HAS_T2_BRANCH == 0 ]]
+    [[ ${ISO_KERNEL_BRANCHES[*]} == literal ]]
+    [[ $KERNEL_PATH == /arch/boot/aarch64/vmlinuz-linux-omarchy ]]
+    [[ ${#INITRD_PATHS[@]} == 1 ]]
+    [[ ${INITRD_PATHS[0]} == /arch/boot/aarch64/initramfs-linux-omarchy.img ]]
+    [[ $ISO_ROOT_IMAGE_PATH == /arch/aarch64/omarchy-root.sfs ]]
+    [[ $ISO_ROOT_CHECKSUM_PATH == /arch/aarch64/omarchy-root.sfs.sha256 ]]
+    [[ $ISO_AIROOTFS_SHA512_PATH == /arch/aarch64/airootfs.sha512 ]]
+  ' _ "$repo_root/omarchy-jump.sh" "$fixture_root"
+  rm -rf -- "$fixture_root"
+}
+
+test_streaming_parser_rejections() {
+  local root=""
+  local duplicate_line=""
+
+  new_root() {
+    root="$(mktemp -d)"
+    make_streaming_tree "$root"
+  }
+  expect_bad_loopback() {
+    local description="$1"
+
+    assert_failure "$description" bash -c '
+      source "$1"
+      ISO_MOUNT="$2"
+      parse_loopback_config
+    ' _ "$repo_root/omarchy-jump.sh" "$root"
+    rm -rf -- "$root"
+  }
+
+  new_root
+  printf '%s\n' "menuentry 'Duplicate' --id 'archlinux' {" "}" >>"$root/boot/grub/loopback.cfg"
+  expect_bad_loopback "duplicate archlinux menuentry"
+
+  new_root
+  printf '%s\n' \
+    "menuentry 'other' --class arch --id 'archlinux-accessibility' {" \
+    '  linux /arch/boot/x86_64/vmlinuz-linux-omarchy archisobasedir=arch img_dev=UUID=${archiso_img_dev_uuid} img_loop="${iso_path}"' \
+    '  initrd /arch/boot/x86_64/initramfs-linux-omarchy.img' \
+    '}' >"$root/boot/grub/loopback.cfg"
+  expect_bad_loopback "missing exact archlinux menuentry"
+
+  new_root
+  sed -i "s/--id 'archlinux'/--id 'archlinux' --id 'archlinux'/" "$root/boot/grub/loopback.cfg"
+  expect_bad_loopback "repeated --id in menuentry header"
+
+  new_root
+  sed -i 's/img_dev=UUID=${archiso_img_dev_uuid}/img_dev=\/dev\/disk\/by-uuid\/evil/' "$root/boot/grub/loopback.cfg"
+  expect_bad_loopback "non-placeholder img_dev"
+
+  new_root
+  sed -i 's/copytoram=n/copytoram=y/' "$root/boot/grub/loopback.cfg"
+  expect_bad_loopback "streaming copytoram=y conflict"
+
+  new_root
+  sed -i 's/copytoram=n/copytoram=n copytoram=y/' "$root/boot/grub/loopback.cfg"
+  expect_bad_loopback "duplicate copytoram argument"
+
+  new_root
+  sed -i 's/ initramfs_options=size=90%//' "$root/boot/grub/loopback.cfg"
+  expect_bad_loopback "missing initramfs_options in streaming mode"
+
+  new_root
+  sed -i 's/copytoram=n/copytoram=n cms_verify/' "$root/boot/grub/loopback.cfg"
+  expect_bad_loopback "forbidden cms_verify argument"
+
+  new_root
+  sed -i 's/copytoram=n/copytoram=n archiso_http_srv=https:\/\/evil/' "$root/boot/grub/loopback.cfg"
+  expect_bad_loopback "forbidden archiso_http_srv argument"
+
+  new_root
+  sed -i 's|initrd /arch/boot/x86_64/initramfs-linux-t2.img|initrd /arch/boot/../initramfs-linux-t2.img|' "$root/boot/grub/loopback.cfg"
+  expect_bad_loopback "initrd path traversal"
+
+  new_root
+  sed -i 's|vmlinuz-${live_kernel}|vmlinuz-${unknown_var}|' "$root/boot/grub/loopback.cfg"
+  expect_bad_loopback "unsupported variable kernel path"
+
+  new_root
+  sed -i '/set live_kernel=linux-t2/d' "$root/boot/grub/loopback.cfg"
+  expect_bad_loopback "missing SMBIOS linux-t2 override"
+
+  new_root
+  sed -i '/unset sys_vendor/d' "$root/boot/grub/loopback.cfg"
+  expect_bad_loopback "malformed SMBIOS guard"
+
+  new_root
+  rm -f -- "$root/arch/boot/x86_64/vmlinuz-linux-t2"
+  expect_bad_loopback "missing T2 kernel"
+
+  new_root
+  rm -f -- "$root/arch/boot/x86_64/initramfs-linux-t2.img"
+  expect_bad_loopback "missing T2 initrd"
+
+  new_root
+  printf 'corrupted\n' >>"$root/arch/x86_64/omarchy-root.sfs"
+  expect_bad_loopback "root image checksum mismatch"
+
+  new_root
+  sed -i '/  omarchy-root.sfs$/d' "$root/arch/x86_64/omarchy-root.sfs.sha256"
+  expect_bad_loopback "root-image checksum omits omarchy-root.sfs"
+
+  new_root
+  duplicate_line="$(head -n 1 "$root/arch/x86_64/omarchy-root.sfs.sha256")"
+  printf '%s\n' "$duplicate_line" >>"$root/arch/x86_64/omarchy-root.sfs.sha256"
+  expect_bad_loopback "duplicate root-image checksum member"
+
+  new_root
+  printf '%s  %s\n' "$(printf '0%.0s' {1..64})" evil.sfs >>"$root/arch/x86_64/omarchy-root.sfs.sha256"
+  expect_bad_loopback "unexpected root-image checksum member"
+
+  new_root
+  printf '%s  ../evil\n' "$(printf '0%.0s' {1..64})" >>"$root/arch/x86_64/omarchy-root.sfs.sha256"
+  expect_bad_loopback "traversal in root-image checksum line"
+
+  new_root
+  printf '%s  omarchy-root.sfs\n' "$(printf '1%.0s' {1..128})" >"$root/arch/x86_64/airootfs.sha512"
+  expect_bad_loopback "airootfs.sha512 mismatch"
+
+  new_root
+  cp -- "$root/arch/x86_64/airootfs.sfs" "$root/arch/x86_64/airootfs.erofs"
+  expect_bad_loopback "ambiguous airootfs sfs and erofs"
+
+  new_root
+  rm -f -- "$root/arch/x86_64/omarchy-root.sfs.sha256"
+  expect_bad_loopback "missing root-image checksum"
 }
 
 test_menu_rendering() {
@@ -151,6 +493,8 @@ test_menu_rendering() {
   KERNEL_PATH="/arch/boot/x86_64/vmlinuz-linux-t2"
   INITRD_PATHS=("/arch/boot/x86_64/initramfs-linux-t2.img")
   ISO_KERNEL_ARGS=("archisobasedir=arch" "quiet")
+  ISO_COPYTORAM="y"
+  ISO_INITRAMFS_OPTIONS=""
   GRUB_PARTMAP_MODULE="part_gpt"
   GRUB_FS_MODULE="btrfs"
   GRUB_FS_UUID="11111111-2222-3333-4444-555555555555"
@@ -164,8 +508,532 @@ test_menu_rendering() {
   assert_file_contains "$rendered" 'loopback loop ($omarchy_iso)$isofile' "selected GRUB root"
   assert_file_contains "$rendered" "img_loop=/var/lib/omarchy-jump/images/fixture.iso" "initramfs-relative path"
   assert_file_contains "$rendered" "img_flags=subvol=@" "Btrfs subvolume flag"
-  assert_file_contains "$rendered" "copytoram=y" "copy-to-RAM requirement"
+  assert_file_contains "$rendered" "earlymodules=loop" "legacy loop module"
+  assert_file_contains "$rendered" "copytoram=y" "legacy copy-to-RAM requirement"
   rm -f -- "$rendered"
+
+  rendered="$(mktemp)"
+  ISO_COPYTORAM="n"
+  ISO_INITRAMFS_OPTIONS="size=90%"
+  emit_menuentry "$rendered"
+  assert_file_contains "$rendered" "copytoram=n" "streaming upstream copytoram mode retained"
+  assert_file_contains "$rendered" "initramfs_options=size=90%" "streaming upstream initramfs sizing retained"
+  assert_failure "streaming menu does not inject copy-to-RAM" \
+    grep -Fq -- "copytoram=y" "$rendered"
+  rm -f -- "$rendered"
+}
+
+test_filename_validation() {
+  local name=""
+  local valid=(
+    omarchy-4.6.1-x86.iso
+    omarchy-4.0.0.iso
+    omarchy-4.6.0-rc1-x86.iso
+    omarchy-4.5.0rc1-x86.iso
+    omarchy-9.9.9-x86.iso
+    omarchy-9.9.9-rc-x86.iso
+    omarchy-cn-9.9.9-x86.iso
+    omarchy-cn-9.9.9rc2-x86.iso
+    omarchy-cn-9.9.9-aarch64.iso
+    omarchy-cn-9.9.9-snapdragon.iso
+    omarchy-edge-2026.10.09.431.iso
+    omarchy-edge-2026.10.09.431-aarch64.iso
+    omarchy-edge-2026.10.09.431-snapdragon.iso
+    omarchy-2026.10.09-x86_64-edge.iso
+    omarchy-2026.10.09-aarch64-snapdragon-edge.iso
+    omarchy-test-x86_64-fast-rc.iso
+    omarchy-2026-12-05-fast-quattro.iso
+    omarchy-2026-12-05-snapdragon-edge.iso
+    omarchy-2026.11.25-x86_64-fast-rc.iso
+    omarchy-2026.10.20-aarch64-rc.iso
+    omarchy-2026.12.05-fast-edge.iso
+  )
+  local invalid=(
+    omarchy-4.6.0--rc1-x86.iso
+    omarchy-4.6.0-rc.iso
+    omarchy-4.6.0rc.iso
+    omarchy-4.6.0-beta1-x86.iso
+    ../omarchy-4.6.0.iso
+    omarchy-../4.6.0.iso
+    omarchy-oem-4.6.1-x86.iso
+    omarchy-cnx-4.6.1-x86.iso
+    omarchy-4.6.1-arm64.iso
+    omarchy-4.6.1-x86.iso.sig
+    omarchy-4.6.1-x86.iso/evil
+  )
+  for name in "${valid[@]}"; do
+    assert_success "valid official ISO filename: $name" validate_iso_filename "$name"
+  done
+  for name in "${invalid[@]}"; do
+    assert_failure "invalid or unsafe ISO filename: $name" \
+      bash -c 'source "$1"; validate_iso_filename "$2"' _ "$repo_root/omarchy-jump.sh" "$name"
+  done
+}
+
+test_ram_policy() {
+  assert_success "legacy RAM just above root image plus 2 GiB" bash -c '
+    source "$1"
+    ISO_BOOT_MODE=legacy
+    ROOT_IMAGE_BYTES=$((1024 * 1024))
+    show_usb_candidates() { :; }
+    evaluate_ram_budget 2098177 2098177 >/dev/null
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "legacy RAM exactly at copy-to-RAM minimum" bash -c '
+    source "$1"
+    ISO_BOOT_MODE=legacy
+    ROOT_IMAGE_BYTES=$((1024 * 1024))
+    show_usb_candidates() { :; }
+    evaluate_ram_budget 2098176 2098176
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_success "streaming RAM at exact minimum thresholds" bash -c '
+    source "$1"
+    ISO_BOOT_MODE=streaming
+    evaluate_ram_budget $((2048 * 1024)) $((1536 * 1024)) >/dev/null
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "streaming RAM below minimum total" bash -c '
+    source "$1"
+    ISO_BOOT_MODE=streaming
+    evaluate_ram_budget $((2048 * 1024 - 1)) $((1536 * 1024))
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "streaming RAM below minimum available" bash -c '
+    source "$1"
+    ISO_BOOT_MODE=streaming
+    evaluate_ram_budget $((4096 * 1024)) $((1536 * 1024 - 1))
+  ' _ "$repo_root/omarchy-jump.sh"
+}
+
+test_streaming_target_disk_guard() {
+  local sysfs_root=""
+
+  sysfs_root="$(mktemp -d)"
+  mkdir -p "$sysfs_root/mmcblk0/device"
+  printf 'SD\n' >"$sysfs_root/mmcblk0/device/type"
+
+  assert_equal $'/dev/vda\n/dev/sdb\n/dev/mmcblk0' "$(bash -c '
+    source "$1"
+    lsblk() {
+      printf "%s\n" \
+        "/dev/sdb disk 100 0 usb" \
+        "/dev/sda disk 100 0 nvme" \
+        "/dev/vda disk 100 0 " \
+        "/dev/mmcblk0boot0 disk 4 0 " \
+        "/dev/mmcblk0 disk 100 0 mmc" \
+        "/dev/zero disk 0 0 " \
+        "/dev/sr0 rom 1 1 " \
+        "/dev/sdb1 part 50 1 usb"
+    }
+    install_disk_candidates /dev/sda "$2"
+  ' _ "$repo_root/omarchy-jump.sh" "$sysfs_root")" "eligible install disk filtering, exclusion, and external ordering"
+  rm -rf -- "$sysfs_root"
+
+  assert_success "streaming guard accepts a separate target disk" bash -c '
+    source "$1"
+    ISO_BOOT_MODE=streaming
+    iso_disk_backing() { printf "/dev/nvme0n1\n"; }
+    install_disk_candidates() { [[ $1 == /dev/nvme0n1 ]] && printf "/dev/nvme1n1\n"; }
+    require_streaming_target_disk >/dev/null
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "streaming guard refuses when host disk is the only target" bash -c '
+    source "$1"
+    ISO_BOOT_MODE=streaming
+    iso_disk_backing() { printf "/dev/nvme0n1\n"; }
+    install_disk_candidates() { :; }
+    require_streaming_target_disk
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "streaming guard fails closed when staging disk cannot resolve" bash -c '
+    source "$1"
+    ISO_BOOT_MODE=streaming
+    iso_disk_backing() { return 1; }
+    require_streaming_target_disk
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "streaming guard fails closed when target enumeration fails" bash -c '
+    source "$1"
+    ISO_BOOT_MODE=streaming
+    iso_disk_backing() { printf "/dev/nvme0n1\n"; }
+    install_disk_candidates() { die "simulated lsblk failure"; }
+    require_streaming_target_disk
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_success "streaming guard is inert for legacy mode" bash -c '
+    source "$1"
+    ISO_BOOT_MODE=legacy
+    iso_disk_backing() { return 1; }
+    install_disk_candidates() { return 1; }
+    require_streaming_target_disk
+  ' _ "$repo_root/omarchy-jump.sh"
+
+  assert_failure "lsblk failure in disk enumeration is not hidden by an empty result" bash -c '
+    source "$1"
+    lsblk() { return 1; }
+    install_disk_candidates /dev/sda >/dev/null
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "ambiguous multi-parent disk backing is refused" bash -c '
+    source "$1"
+    lsblk() {
+      case "$*" in
+        *PKNAME*) printf "parent1\nparent2\n" ;;
+        *) printf "disk\n" ;;
+      esac
+    }
+    iso_disk_backing /dev/loop0
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "parent cycle in disk backing is refused" bash -c '
+    source "$1"
+    lsblk() {
+      case "$*" in
+        *"PKNAME -- /dev/loop0"*) printf "loop0\n" ;;
+        *) printf "disk\n" ;;
+      esac
+    }
+    iso_disk_backing /dev/loop0
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "non-disk final backing is refused" bash -c '
+    source "$1"
+    lsblk() {
+      case "$*" in
+        *PKNAME*) : ;;
+        *) printf "loop\n" ;;
+      esac
+    }
+    iso_disk_backing /dev/loop0
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "non-block storage source is refused" bash -c '
+    source "$1"
+    iso_disk_backing /tmp/not-a-block-device
+  ' _ "$repo_root/omarchy-jump.sh"
+}
+
+test_stale_state_cleanup() {
+  local work=""
+  local state=""
+  local images=""
+
+  work="$(mktemp -d)"
+  state="$work/state"
+  images="$work/images"
+  mkdir -p "$state/gnupg.ABC123" "$state/iso-mount.ABC123" "$images"
+  : >"$state/manifest"
+  : >"$state/keep.txt"
+  : >"$state/manifest.ABC123"
+  : >"$images/.download-iso.ABC123"
+  : >"$images/.download-iso.SHORT"
+  : >"$images/omarchy-test.iso"
+  ln -s /etc/passwd "$images/.local-iso.SYM123"
+  bash -c '
+    source "$1"
+    cleanup_stale_state_dirs "$2" "$3"
+  ' _ "$repo_root/omarchy-jump.sh" "$state" "$images" 2>/dev/null
+  assert_success "real manifest survives stale cleanup" test -f "$state/manifest"
+  assert_success "unrelated state file survives stale cleanup" test -f "$state/keep.txt"
+  assert_success "cached ISO survives stale cleanup" test -f "$images/omarchy-test.iso"
+  assert_failure "stale manifest temp removed" test -e "$state/manifest.ABC123"
+  assert_failure "stale download temp removed" test -e "$images/.download-iso.ABC123"
+  assert_failure "stale gnupg home removed" test -e "$state/gnupg.ABC123"
+  assert_failure "stale ISO mount dir removed" test -e "$state/iso-mount.ABC123"
+  assert_success "unmatched filename survives stale cleanup" test -f "$images/.download-iso.SHORT"
+  assert_success "symlink is not removed by stale cleanup" test -L "$images/.local-iso.SYM123"
+  rm -rf -- "$work"
+}
+
+test_grub_transaction_and_rollback() {
+  local tools=""
+
+  if ! user_mount_namespace_available; then
+    return 0
+  fi
+
+  tools="$(mktemp -d)"
+  write_mock_grub_tools "$tools"
+  assert_success "GRUB transaction recovery and rollback in an isolated namespace" \
+    unshare -rm bash -c '
+      set -Eeuo pipefail
+      export LC_ALL=C
+      umask 022
+      repo="$(dirname -- "$1")"
+      tools="$2"
+      mount -t tmpfs tmpfs /boot
+      mkdir -p /boot/grub
+      chmod 0755 /boot/grub
+      mount -t tmpfs tmpfs /etc/grub.d
+      chmod 0755 /etc/grub.d
+      : >/boot/grub/grubenv
+      chmod 0600 /boot/grub/grubenv
+      : >/boot/grub/grub.cfg
+      chmod 0644 /boot/grub/grub.cfg
+      work="$(mktemp -d)"
+      source "$repo/omarchy-jump.sh"
+      trap - EXIT HUP INT TERM
+      STATE_DIR="$work/state"
+      IMAGE_DIR="$STATE_DIR/images"
+      GRUB_SCRIPT=/etc/grub.d/40_omarchy
+      export TEST_GRUB_SCRIPT="$GRUB_SCRIPT"
+      GRUB_CONFIG=/boot/grub/grub.cfg
+      GRUB_ENV=/boot/grub/grubenv
+      GRUB_EDITENV="$tools/editenv"
+      GRUB_MKCONFIG="$tools/mkconfig"
+      GRUB_SCRIPT_CHECK=true
+      KERNEL_PATH=/arch/boot/x86_64/vmlinuz-linux-t2
+      INITRD_PATHS=(/arch/boot/x86_64/initramfs-linux-t2.img)
+      ISO_KERNEL_ARGS=(archisobasedir=arch quiet)
+      ISO_COPYTORAM=y
+      ISO_INITRAMFS_OPTIONS=""
+      GRUB_PARTMAP_MODULE=part_gpt
+      GRUB_FS_MODULE=ext4
+      GRUB_FS_UUID=11111111-2222-3333-4444-555555555555
+      GRUB_ISO_PATH=/var/lib/omarchy-jump/images/fixture.iso
+      INITRAMFS_ISO_PATH=/var/lib/omarchy-jump/images/fixture.iso
+      INITRAMFS_IMG_FLAGS=""
+      STAGED_ISO="$work/fixture.iso"
+      ISO_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      mkdir -p "$STATE_DIR" "$IMAGE_DIR"
+      chmod 0700 "$STATE_DIR"
+      revalidate_boot_targets() { :; }
+
+      install_grub_entry
+      test -x /etc/grub.d/40_omarchy
+      test -f "$STATE_DIR/manifest"
+      grep -Fq -- "--id '\''omarchy-jump'\''" /boot/grub/grub.cfg
+      ! test -e "$STATE_DIR"/previous-manifest.*
+
+      install_grub_entry
+      test "$(grep -cF "menuentry '\''Omarchy installer (one time)'\'' --id '\''omarchy-jump'\''" /boot/grub/grub.cfg)" = 1
+      ! test -e "$STATE_DIR"/previous-manifest.*
+
+      before_script="$(sha256sum /etc/grub.d/40_omarchy)"
+      before_config="$(sha256sum /boot/grub/grub.cfg)"
+      before_manifest="$(sha256sum "$STATE_DIR/manifest")"
+      set +e
+      ( GRUB_MKCONFIG="$tools/fail-mkconfig"; export GRUB_MKCONFIG; install_grub_entry ) >/dev/null 2>&1
+      status=$?
+      set -e
+      test "$status" -ne 0
+      test "$(sha256sum /etc/grub.d/40_omarchy)" = "$before_script"
+      test "$(sha256sum /boot/grub/grub.cfg)" = "$before_config"
+      test "$(sha256sum "$STATE_DIR/manifest")" = "$before_manifest"
+      ! test -e "$STATE_DIR"/previous-manifest.*
+
+      rollback
+      test ! -e /etc/grub.d/40_omarchy
+      test ! -e "$STATE_DIR/manifest"
+      ! grep -Fq -- "--id '\''omarchy-jump'\''" /boot/grub/grub.cfg
+
+      install_grub_entry
+      rm -f /etc/grub.d/40_omarchy
+      rollback
+      test ! -e /etc/grub.d/40_omarchy
+      test ! -e "$STATE_DIR/manifest"
+      ! grep -Fq -- "--id '\''omarchy-jump'\''" /boot/grub/grub.cfg
+
+      install_grub_entry
+      rm -f /etc/grub.d/40_omarchy "$STATE_DIR/manifest"
+      set +e
+      ( rollback ) >/dev/null 2>&1
+      status=$?
+      set -e
+      test "$status" -ne 0
+      grep -Fq -- "--id '\''omarchy-jump'\''" /boot/grub/grub.cfg
+      set +e
+      ( install_grub_entry ) >/dev/null 2>&1
+      status=$?
+      set -e
+      test "$status" -ne 0
+      test ! -e /etc/grub.d/40_omarchy
+      grep -Fq -- "--id '\''omarchy-jump'\''" /boot/grub/grub.cfg
+
+      "$GRUB_MKCONFIG" -o /boot/grub/grub.cfg
+      install_grub_entry
+      rm -f /etc/grub.d/40_omarchy
+      test -f "$STATE_DIR/manifest"
+      install_grub_entry
+      test -x /etc/grub.d/40_omarchy
+      test -f "$STATE_DIR/manifest"
+      ! test -e "$STATE_DIR"/previous-manifest.*
+      grep -Fq -- "--id '\''omarchy-jump'\''" /boot/grub/grub.cfg
+
+      rm -f /etc/grub.d/40_omarchy
+      printf "#!/bin/sh\necho unrelated\n" >/etc/grub.d/40_omarchy
+      chmod 0755 /etc/grub.d/40_omarchy
+      set +e
+      ( install_grub_entry ) >/dev/null 2>&1
+      status=$?
+      set -e
+      test "$status" -ne 0
+      grep -Fq "echo unrelated" /etc/grub.d/40_omarchy
+
+      rm -f /etc/grub.d/40_omarchy
+      arm_oneshot
+      "$GRUB_EDITENV" "$GRUB_ENV" set next_entry=omarchy-jump
+      rollback
+      test -z "$(grub_next_entry)"
+      "$GRUB_EDITENV" "$GRUB_ENV" set next_entry=other-entry
+      set +e
+      ( rollback ) >/dev/null 2>&1
+      status=$?
+      set -e
+      test "$status" -ne 0
+      test "$(grub_next_entry)" = other-entry
+    ' _ "$repo_root/omarchy-jump.sh" "$tools"
+  rm -rf -- "$tools"
+}
+
+test_usb_alignment_and_partial_ownership() {
+  local work=""
+  local marker=""
+  local iso=""
+  local state=""
+
+  work="$(mktemp -d)"
+  iso="$work/staged.iso"
+  state="$work/state"
+  mkdir -p "$state"
+  chmod 0700 "$state"
+  printf '0123456789abcdef0123456789abcdef' >"$iso"
+  marker="$state/usb-partial"
+  # shellcheck disable=SC2034 # The marker path documents the fixture layout.
+
+  assert_success "USB alignment accepts 512 and 2048 aligned media" bash -c '
+    source "$1"
+    blockdev() {
+      if [[ "$1" == --getss ]]; then printf "512\n"; else printf "2048\n"; fi
+    }
+    validate_usb_alignment 1447936 /dev/fake
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "USB alignment rejects 4096-physical media when ISO is unaligned" bash -c '
+    source "$1"
+    blockdev() {
+      if [[ "$1" == --getss ]]; then printf "512\n"; else printf "4096\n"; fi
+    }
+    validate_usb_alignment 1447936 /dev/fake
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_success "USB alignment accepts 4096-physical media when ISO is aligned" bash -c '
+    source "$1"
+    blockdev() {
+      if [[ "$1" == --getss ]]; then printf "512\n"; else printf "4096\n"; fi
+    }
+    validate_usb_alignment 6427947008 /dev/fake
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "USB alignment rejects an unsupported logical sector size" bash -c '
+    source "$1"
+    blockdev() {
+      if [[ "$1" == --getss ]]; then printf "4096\n"; else printf "512\n"; fi
+    }
+    validate_usb_alignment 1000 /dev/fake
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "USB alignment rejects an unsupported physical sector size" bash -c '
+    source "$1"
+    blockdev() {
+      if [[ "$1" == --getss ]]; then printf "512\n"; else printf "1024\n"; fi
+    }
+    validate_usb_alignment 1048576 /dev/fake
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "USB alignment rejects non-ISO-sized multiples of 512" bash -c '
+    source "$1"
+    blockdev() {
+      if [[ "$1" == --getss ]]; then printf "512\n"; else printf "512\n"; fi
+    }
+    validate_usb_alignment 1024 /dev/fake
+  ' _ "$repo_root/omarchy-jump.sh"
+  assert_failure "USB alignment rejects blockdev failures" bash -c '
+    source "$1"
+    blockdev() { return 1; }
+    validate_usb_alignment 1048576 /dev/fake
+  ' _ "$repo_root/omarchy-jump.sh"
+
+  assert_success "usable block device resolves to its whole disk" bash -c '
+    source "$1"
+    device="$2"
+    [[ -b "$device" ]] || exit 0
+    lsblk() {
+      local joined=""
+      joined="$(printf "%s " "$@")"
+      joined="${joined//$'\''\n'\''/ }"
+      case "$joined" in
+        *"TYPE "*"$device"*) printf "disk\n" ;;
+        *"PKNAME "*"$device"*) : ;;
+        *) return 1 ;;
+      esac
+    }
+    actual="$(iso_disk_backing "$device")"
+    [[ "$actual" == "$device" ]]
+  ' _ "$repo_root/omarchy-jump.sh" /dev/loop0
+
+  assert_root_ns_failure "unsafe partial marker mode is refused" '
+    source "$1"
+    state=$2
+    marker="$state/usb-partial"
+    printf "version=1\nidentity=/dev/x|\niso_sha256=%064d\niso_bytes=32\noriginal_prefix_sha256=%064d\n" 0 0 >"$marker"
+    chmod 0644 "$marker"
+    USB_PARTIAL_MARKER_OVERRIDE="$marker"
+    load_usb_partial_marker
+  ' "$state"
+  assert_root_ns_success "valid partial marker is loaded" '
+    source "$1"
+    state=$2
+    marker="$state/usb-partial"
+    printf "version=1\nidentity=/dev/x|\niso_sha256=%064d\niso_bytes=32\noriginal_prefix_sha256=%064d\n" 0 0 >"$marker"
+    chmod 0600 "$marker"
+    USB_PARTIAL_MARKER_OVERRIDE="$marker"
+    load_usb_partial_marker
+    [[ $USB_PARTIAL_MARKER_PRESENT == 1 ]]
+    [[ $USB_PARTIAL_MARKER_IDENTITY == "/dev/x|" ]]
+    [[ $USB_PARTIAL_MARKER_ISO_BYTES == 32 ]]
+  ' "$state"
+  assert_root_ns_failure "partial marker with duplicate key is refused" '
+    source "$1"
+    state=$2
+    marker="$state/usb-partial"
+    printf "version=1\nversion=1\nidentity=/dev/x|\niso_sha256=%064d\niso_bytes=32\noriginal_prefix_sha256=%064d\n" 0 0 >"$marker"
+    chmod 0600 "$marker"
+    USB_PARTIAL_MARKER_OVERRIDE="$marker"
+    load_usb_partial_marker
+  ' "$state"
+  assert_root_ns_failure "partial marker with unknown key is refused" '
+    source "$1"
+    state=$2
+    marker="$state/usb-partial"
+    printf "version=1\nidentity=/dev/x|\niso_sha256=%064d\niso_bytes=32\noriginal_prefix_sha256=%064d\nunknown=x\n" 0 0 >"$marker"
+    chmod 0600 "$marker"
+    USB_PARTIAL_MARKER_OVERRIDE="$marker"
+    load_usb_partial_marker
+  ' "$state"
+  assert_root_ns_failure "partial marker naming another ISO is refused" '
+    source "$1"
+    state=$2
+    marker="$state/usb-partial"
+    printf "version=1\nidentity=/dev/disk/by-id/usb-X|/dev/sdz|\niso_sha256=%064d\niso_bytes=32\noriginal_prefix_sha256=%064d\n" 0 0 >"$marker"
+    chmod 0600 "$marker"
+    USB_PARTIAL_MARKER_OVERRIDE="$marker"
+    STAGED_ISO="$3"
+    ISO_SHA256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    USB_DEVICE=/dev/disk/by-id/usb-X
+    check_usb_partial_ownership
+  ' "$state" "$iso"
+  assert_root_ns_failure "partial marker naming another device is refused" '
+    source "$1"
+    state=$2
+    marker="$state/usb-partial"
+    printf "version=1\nidentity=/dev/disk/by-id/usb-OTHER|/dev/sdz|\niso_sha256=%064d\niso_bytes=32\noriginal_prefix_sha256=%064d\n" "$(sha256sum "$3" | awk "{print \$1}")" 0 >"$marker"
+    chmod 0600 "$marker"
+    USB_PARTIAL_MARKER_OVERRIDE="$marker"
+    STAGED_ISO="$3"
+    ISO_SHA256="$(sha256sum "$3" | awk "{print \$1}")"
+    USB_DEVICE=/dev/disk/by-id/usb-X
+    check_usb_partial_ownership
+  ' "$state" "$iso"
+  assert_root_ns_success "partial marker for this ISO and device enables owned recovery" '
+    source "$1"
+    state=$2
+    marker="$state/usb-partial"
+    printf "version=1\nidentity=/dev/disk/by-id/usb-X|/dev/sdz|\niso_sha256=%s\niso_bytes=32\noriginal_prefix_sha256=%064d\n" "$(sha256sum "$3" | awk "{print \$1}")" 0 >"$marker"
+    chmod 0600 "$marker"
+    USB_PARTIAL_MARKER_OVERRIDE="$marker"
+    STAGED_ISO="$3"
+    ISO_SHA256="$(sha256sum "$3" | awk "{print \$1}")"
+    USB_DEVICE=/dev/disk/by-id/usb-X
+    check_usb_partial_ownership
+    [[ $USB_OWNED_PARTIAL_RECOVERY == 1 ]]
+  ' "$state" "$iso"
+
+  rm -rf -- "$work"
 }
 
 test_release_key() {
@@ -173,6 +1041,73 @@ test_release_key() {
   RELEASE_FINGERPRINT="0000000000000000000000000000000000000000"
   assert_failure "wrong pinned release-key fingerprint" validate_release_key
   RELEASE_FINGERPRINT="$OFFICIAL_RELEASE_FINGERPRINT"
+}
+
+test_stale_temp_families_and_grub_cleanup() {
+  local work=""
+  local state=""
+  local images=""
+  local grub_dir=""
+  local boot_grub=""
+
+  work="$(mktemp -d)"
+  state="$work/state"
+  images="$work/images"
+  grub_dir="$work/grub.d"
+  boot_grub="$work/boot-grub"
+  mkdir -p "$state/gnupg.ABC123" "$state/iso-mount.ABC123" "$images" "$grub_dir" "$boot_grub"
+  : >"$state/manifest"
+  : >"$state/keep.txt"
+  : >"$state/manifest.ABC123"
+  : >"$state/gpg-status.ABC123"
+  : >"$state/previous-grub-script.ABC123"
+  : >"$state/previous-manifest.ABC123"
+  : >"$state/rollback-script.ABC123"
+  : >"$state/menuentry.ABC123.cfg"
+  : >"$state/grub-refresh.ABC123"
+  : >"$state/usb-partial.ABC123"
+  : >"$images/.local-iso.ABC123"
+  : >"$images/.local-sig.ABC123"
+  : >"$images/.download-iso.ABC123"
+  : >"$images/.download-sig.ABC123"
+  : >"$images/.emergency-reserve.ABC123"
+  : >"$images/.download-iso.SHORT"
+  : >"$images/omarchy-test-x86_64-fast-rc.iso"
+  : >"$images/.local-iso.SYM123"
+  : >"$grub_dir/.40_omarchy.ABC123"
+  : >"$grub_dir/.40_omarchy.restore.ABC123"
+  : >"$grub_dir/.grub.cfg.ABC123"
+  : >"$grub_dir/.grub.cfg.backup.ABC123"
+  : >"$grub_dir/40_omarchy"
+  : >"$grub_dir/.unrelated.ABC123"
+  ln -s /etc/passwd "$grub_dir/.40_omarchy.SYM123"
+  bash -c '
+    source "$1"
+    root_controls_path() { [[ -d "$1" && ! -L "$1" ]]; }
+    cleanup_stale_state_dirs "$2" "$3"
+    cleanup_stale_grub_temps "$4"
+  ' _ "$repo_root/omarchy-jump.sh" "$state" "$images" "$grub_dir" 2>/dev/null
+
+  assert_success "real manifest survives stale state cleanup" test -f "$state/manifest"
+  assert_success "unrelated state file survives stale state cleanup" test -f "$state/keep.txt"
+  assert_success "cached ISO survives stale state cleanup" test -f "$images/omarchy-test-x86_64-fast-rc.iso"
+  assert_success "unmatched temporary name survives stale state cleanup" test -f "$images/.download-iso.SHORT"
+  assert_success "symlinked temp name survives stale state cleanup" test -L "$grub_dir/.40_omarchy.SYM123"
+  assert_success "real generator survives stale GRUB cleanup" test -f "$grub_dir/40_omarchy"
+  assert_success "unrelated GRUB temp prefix survives stale GRUB cleanup" test -f "$grub_dir/.unrelated.ABC123"
+
+  local name=""
+  for name in \
+    "$state/manifest.ABC123" "$state/gpg-status.ABC123" "$state/previous-grub-script.ABC123" \
+    "$state/previous-manifest.ABC123" "$state/rollback-script.ABC123" "$state/menuentry.ABC123.cfg" \
+    "$state/grub-refresh.ABC123" "$state/usb-partial.ABC123" "$state/gnupg.ABC123" \
+    "$state/iso-mount.ABC123" "$images/.local-iso.ABC123" "$images/.local-sig.ABC123" \
+    "$images/.download-iso.ABC123" "$images/.download-sig.ABC123" "$images/.emergency-reserve.ABC123" \
+    "$grub_dir/.40_omarchy.ABC123" "$grub_dir/.40_omarchy.restore.ABC123" "$grub_dir/.grub.cfg.ABC123" \
+    "$grub_dir/.grub.cfg.backup.ABC123"; do
+    assert_failure "stale private temp removed: ${name##*/}" test -e "$name"
+  done
+  rm -rf -- "$work"
 }
 
 test_secure_boot_state_reconciliation() {
@@ -484,7 +1419,15 @@ test_option_parsing
 test_url_validation
 test_paths
 test_loopback_parser
+test_streaming_parser_rejections
 test_menu_rendering
+test_filename_validation
+test_ram_policy
+test_streaming_target_disk_guard
+test_stale_state_cleanup
+test_stale_temp_families_and_grub_cleanup
+test_grub_transaction_and_rollback
+test_usb_alignment_and_partial_ownership
 test_release_key
 test_secure_boot_state_reconciliation
 test_reserved_menu_id_detection

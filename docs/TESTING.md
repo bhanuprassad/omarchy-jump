@@ -9,12 +9,17 @@ Install Bash, GnuPG, ShellCheck, shfmt, and xorriso, then run:
 ```
 
 The fast suite performs Bash parsing, ShellCheck, shfmt verification,
-`git diff --check`, and 50 unit assertions. The assertions cover option and
-HTTPS validation, publisher-key pinning, signed loopback parsing, malicious
-path and kernel-argument rejection, storage-aware menu rendering, stable menu
-IDs, exact Ubuntu/Fedora/Enterprise Linux UEFI-stub grammars, GRUB environment
-load/save contracts, one-shot/persistent-default safety, and ambiguous UUID
-rejection.
+`git diff --check`, and 191 unit assertions. The assertions cover option,
+URL, release-filename, and HTTPS validation; publisher-key pinning; x86-64 and
+aarch64 loopback parsing including SMBIOS `linux-t2` and `live_initrd`;
+malicious path, kernel-argument, storage-helper, and root-image-chain
+rejections; legacy and streaming boot-mode rendering; storage-aware menu
+rendering; stable menu IDs; exact Ubuntu/Fedora/Enterprise Linux UEFI-stub
+grammars; GRUB environment load/save contracts; transactional GRUB
+install/rerun/failure-restore/rollback and stale-entry recovery in an isolated
+mount namespace when available; stale private-temp cleanup; USB sector
+alignment and partial-write ownership/refusals; one-shot/persistent-default
+safety; and ambiguous UUID rejection.
 
 Build the small signed staging fixture alone with:
 
@@ -42,8 +47,9 @@ test -r /dev/kvm -a -w /dev/kvm
 The guest needs outbound package-repository access because cloud images do not
 contain every runtime dependency. The host needs enough free space for the
 pinned cloud images, one 24 GiB sparse overlay per selected row, and results.
-The opt-in official row assigns 9 GiB to the guest; allow additional host
-headroom for QEMU and file cache.
+The opt-in official row assigns 8 GiB to the guest and a separate 40 GiB
+sparse install-target disk; allow additional host headroom for QEMU and file
+cache.
 
 The default cache is `/tmp/omarchy-jump-qemu-cache`. The runner makes the cache
 and result root private to the invoking user, rejects symlinked paths and
@@ -70,15 +76,16 @@ This default run covers the five distro layouts plus Secure Boot, USB, and the
 synthetic one-shot. The large official release gate is explicit:
 
 ```bash
-OMARCHY_OFFICIAL_ISO=/path/to/omarchy-4.0.0.iso \
-OMARCHY_OFFICIAL_SIGNATURE=/path/to/omarchy-4.0.0.iso.sig \
+OMARCHY_OFFICIAL_ISO=/path/to/omarchy-4.6.1-x86.iso \
+OMARCHY_OFFICIAL_SIGNATURE=/path/to/omarchy-4.6.1-x86.iso.sig \
   ./test/qemu/matrix official
 ```
 
-The official row accepts only the pinned 4.0.0 ISO and signature hashes, then
+The official row accepts only the pinned 4.6.1 ISO and signature hashes, then
 verifies the detached signature with the committed pinned key before QEMU. If
-the variables are omitted, the default paths are `/tmp/omarchy-4.0.0.iso` and
-`/tmp/omarchy-4.0.0.iso.sig`.
+the variables are omitted, the default paths are `/tmp/omarchy-4.6.1-x86.iso`
+and `/tmp/omarchy-4.6.1-x86.iso.sig`. The historical 4.0.0 hashes and results
+in `docs/evidence/` are not accepted by this updated gate.
 
 Or select one or more rows:
 
@@ -134,6 +141,14 @@ the real interactive `WIPE /dev/DEVICE` contract, raw-writes the fixture,
 performs the guest read-back, and independently compares the ISO-sized bytes
 from the host.
 
+The `usb` row also exercises the maintained fixture filename
+`omarchy-test-x86_64-fast-rc.iso`; QEMU's default USB-storage device reports
+512-byte logical and physical sectors, which the fixture satisfies. The
+launcher validates logical, physical, and ISO9660 sector alignment, and unit
+tests cover misaligned and unsupported-sector cases. Partial-write ownership
+markers are exercised by unit tests; the positive USB row covers marker
+creation and removal around a successful write.
+
 The `oneshot` row constructs a separately bootable ISO inside the Ubuntu guest
 from its stock kernel and a static BusyBox initramfs, signs it with the
 ephemeral fixture key, and invokes the production reboot path. The sequence is:
@@ -148,15 +163,21 @@ Some GRUB builds preserve an empty `next_entry=` record after consumption. The
 safety property is that the value is empty—not that the key's serialized line
 must be absent.
 
-The `official` row uses the unchanged signed Omarchy 4.0.0 ISO. A 9 GiB Ubuntu
-guest stages it through the production launcher, then the driver follows the
-official ISO repository's QMP screendump/OCR pattern. It waits for the real
-“Beautiful, Modern & Opinionated” greeter, captures it, and switches to a live
-TTY without pressing Return at the installer. From that TTY it records Omarchy
-4.0.0 `/etc/os-release`, proves `/dev/vda1` (the staged ISO filesystem) has no
-mount, and reboots. The host must return once, show an empty one-shot value,
-rollback, and power off. Screenshots are evidence of live boot, not a substitute
-for the serial source-release and rollback markers.
+The `official` row uses the unchanged signed Omarchy 4.6.1 ISO and gives the
+guest a separate 40 GiB virtio install-target disk; that target is required so
+the launcher's streaming-mode guard can prove the host staging disk is not the
+only eligible install target. An 8 GiB Ubuntu guest stages it through the
+production launcher, then the driver follows the official ISO repository's
+QMP screendump/OCR pattern. It waits for the real “Linux by DHH” greeter,
+captures it, and switches to a live TTY without pressing Return at the
+installer. From that TTY it records `/etc/os-release` and `/proc/cmdline` and
+proves the streaming boot medium remains mounted at `/run/archiso/bootmnt` as
+iso9660 with `arch/x86_64/omarchy-root.sfs` and its `.sha256`, `copytoram=n`,
+and `initramfs_options=size=90%`, emitting
+`QEMU_OFFICIAL_STREAMING_MEDIUM:PASS`. It then reboots. The host must return
+once, show an empty one-shot value, rollback, and power off. Screenshots are
+evidence of live boot, not a substitute for the serial streaming-medium,
+return, and rollback markers.
 
 ## Evidence rules for a new support row
 
@@ -181,10 +202,13 @@ partition, and cache state.
 
 ## Official ISO and installation gates
 
-The `official` row satisfies the live-boot gate for exactly Omarchy 4.0.0 on the
-recorded Ubuntu layout. Every new default Omarchy release needs the same
-unchanged-ISO test because its loopback contract, live-root size, and boot
-behavior can change.
+The `official` row satisfies the live-boot gate for exactly Omarchy 4.6.1 on
+the recorded Ubuntu layout with a separate virtual install-target disk. Every
+new default Omarchy release needs the same unchanged-ISO test because its
+loopback contract, live-root size, boot behavior, and streaming-target rules
+can change. The historical 4.0.0 live-boot and full-install evidence in
+`docs/evidence/` remains a record of those exact earlier runs and is not
+converted into 4.6.1 evidence.
 
 A full installation test is a separate destructive gate. It must use a newly
 created disposable target disk and Omarchy's supported automation, prove the
@@ -193,10 +217,11 @@ installer.
 
 The full-install adapter runs the official repository's real QMP/OCR
 `omarchy-iso-test --install-only` flow from pinned upstream commit
-`0c1333837f73835ee34c9310b94bb38c0a2250c7`. It archives that commit into the
-private result tree, verifies the upstream harness hash, and changes only the
-two Arch-host OVMF package paths to their Ubuntu equivalents. A small private
-`magick` wrapper uses ImageMagick 6's `convert`; dependency installation is
+`852c7d27ca675006745ccf584aa25c327e628926`. It archives that commit into the
+private result tree, verifies the upstream harness SHA-256
+`ec2d9286e37c461ebaa8db8e5fc35e672d33e5b92c781afd8c3f1743b8e791a3`, and
+changes only the two Arch-host OVMF package paths to their Ubuntu equivalents.
+A small private `magick` wrapper uses ImageMagick 6's `convert`; dependency installation is
 replaced by an explicit host preflight. The configurator, disk warning,
 installer dashboard, reboot prompt, first installed-system boot, console SSH
 bootstrap, and clean shutdown remain the official harness's code.
@@ -204,20 +229,25 @@ bootstrap, and clean shutdown remain the official harness's code.
 Prepare a current checkout containing the pinned commit, then run:
 
 ```bash
-git clone https://github.com/omacom-io/omarchy-iso.git /tmp/omarchy-iso-quattro
-git -C /tmp/omarchy-iso-quattro fetch origin quattro
+git clone https://github.com/omacom-io/omarchy-iso.git /tmp/omarchy-iso-full
+git -C /tmp/omarchy-iso-full fetch origin
 ./test/qemu/upstream-install
 ```
 
-The defaults use the same exact `/tmp/omarchy-4.0.0.iso` and detached signature
-as the `official` row, 9216 MiB of RAM, localhost SSH ports 24222-24223, a fresh
-40 GiB qcow2 disk, and a fresh OVMF variable store. Override the checkout,
+The defaults use the same exact `/tmp/omarchy-4.6.1-x86.iso` and detached
+signature as the `official` row, 8192 MiB of RAM, localhost SSH ports
+24222-24223, a fresh 40 GiB qcow2 disk, and a fresh OVMF variable store.
+The adapter discovers the single base directory created by the upstream
+harness under its private checkout instead of assuming a fixed label. Override
+the checkout,
 ports, memory, timeout, or a fresh private result path with the documented
 `OMARCHY_ISO_CHECKOUT`, `OMARCHY_INSTALL_*`, and `OMARCHY_QEMU_RESULTS`
 variables in the script.
 
 This direct official-harness install composes with the separate launcher row:
-the launcher row proves the unchanged ISO is reached through `omarchy-jump`
-and releases its source; the upstream flow proves that exact signed ISO can
-erase a newly created disposable disk, finish installation, and boot the
-installed system. Neither test touches a workstation disk.
+the launcher row proves the unchanged streaming ISO is reached through
+`omarchy-jump`, retains its boot medium for root-image verification, and
+returns/rolls back; the upstream flow proves that exact signed ISO can erase a
+newly created disposable disk, finish installation, and boot the installed
+system. Neither test touches a workstation disk. The two are compositional
+evidence rather than one continuous launcher-to-install VM run.

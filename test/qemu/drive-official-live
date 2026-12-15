@@ -175,7 +175,7 @@ type_command() {
 
 wait_for_qmp
 printf 'waiting for unchanged official ISO live greeter\n'
-wait_for_screen 'Beautiful.*Opinionated|Opinionated' 1200
+wait_for_screen 'Linux by DHH' 1200
 capture_screen "$result_directory/official-live-greeter.png"
 
 # Do not begin the installer. Switch away from its greeter to a live TTY.
@@ -191,16 +191,17 @@ fi
 type_command 'echo QEMU_OFFICIAL_LIVE_BOOTED >/dev/ttyS0'
 wait_for_serial QEMU_OFFICIAL_LIVE_BOOTED 30
 type_command 'cat /etc/os-release >/dev/ttyS0'
-type_command 'findmnt -rn -S /dev/vda1 >/dev/ttyS0'
-type_command 'if findmnt -rn -S /dev/vda1 | grep -q .; then echo QEMU_OFFICIAL_SOURCE_RELEASED:FAIL >/dev/ttyS0; else echo QEMU_OFFICIAL_SOURCE_RELEASED:PASS >/dev/ttyS0; fi'
-wait_for_serial QEMU_OFFICIAL_SOURCE_RELEASED: 30
-if grep -Fq 'QEMU_OFFICIAL_SOURCE_RELEASED:FAIL' "$serial_log"; then
-  capture_screen "$result_directory/official-live-source-still-mounted.png" || true
-  printf 'official live environment retained the staged host filesystem\n' >&2
+type_command 'cat /proc/cmdline >/dev/ttyS0'
+type_command 'findmnt -rn -M /run/archiso/bootmnt -o SOURCE,FSTYPE >/dev/ttyS0'
+type_command 'if findmnt -rn -M /run/archiso/bootmnt -o FSTYPE | grep -qx iso9660 && test -s /run/archiso/bootmnt/arch/x86_64/omarchy-root.sfs && test -s /run/archiso/bootmnt/arch/x86_64/omarchy-root.sfs.sha256 && grep -qw copytoram=n /proc/cmdline && grep -Fqw initramfs_options=size=90% /proc/cmdline; then echo QEMU_OFFICIAL_STREAMING_MEDIUM:PASS >/dev/ttyS0; else echo QEMU_OFFICIAL_STREAMING_MEDIUM:FAIL >/dev/ttyS0; fi'
+wait_for_serial QEMU_OFFICIAL_STREAMING_MEDIUM: 30
+if grep -Fq 'QEMU_OFFICIAL_STREAMING_MEDIUM:FAIL' "$serial_log"; then
+  capture_screen "$result_directory/official-live-streaming-medium-missing.png" || true
+  printf 'official live environment did not retain the streaming boot medium and root-image chain\n' >&2
   exit 1
 fi
 capture_screen "$result_directory/official-live-shell.png"
 
 type_command 'systemctl reboot'
 wait_for_serial QEMU_OFFICIAL_RETURN:PASS 600
-printf 'official ISO live boot, source release, return, and rollback observed\n'
+printf 'official ISO streaming live boot, boot-medium retention, return, and rollback observed\n'

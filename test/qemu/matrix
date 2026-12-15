@@ -6,8 +6,8 @@ umask 077
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 official_release_fingerprint="40DFB630FF42BCFFB047046CF0134EE680CAC571"
-official_release_sha256="9224fab3720560f771969a99a499e5f7e0f8e2d6a0681d872d52f05fb5003da4"
-official_signature_sha256="05a2765f7ec223473e1390c608ea1fa771fdabf9f90287fe5b448d7c32ceb727"
+official_release_sha256="9421056d1963885737e2748ccd8e4c64776a04c335588c8dd70c97b621d4a594"
+official_signature_sha256="91564e2e57ea2ff8adba7b3e0c37cff2ef963406c0237a98d0df7711ff374fae"
 cache_dir="${OMARCHY_QEMU_CACHE:-/tmp/omarchy-jump-qemu-cache}"
 run_root="${OMARCHY_QEMU_RESULTS:-$repo_root/test-runs/qemu-$(date +%Y%m%d-%H%M%S)}"
 
@@ -144,7 +144,7 @@ fetch_image() {
 }
 
 prepare_official_source() {
-  local iso="${OMARCHY_OFFICIAL_ISO:-/tmp/omarchy-4.0.0.iso}"
+  local iso="${OMARCHY_OFFICIAL_ISO:-/tmp/omarchy-4.6.1-x86.iso}"
   local signature="${OMARCHY_OFFICIAL_SIGNATURE:-${iso}.sig}"
   local source_directory="$run_root/official-source"
   local verify_home="$run_root/official-host-verification"
@@ -185,8 +185,8 @@ prepare_official_source() {
     return 1
   }
 
-  ln -- "$iso" "$source_directory/omarchy-4.0.0.iso"
-  ln -- "$signature" "$source_directory/omarchy-4.0.0.iso.sig"
+  ln -- "$iso" "$source_directory/omarchy-4.6.1-x86.iso"
+  ln -- "$signature" "$source_directory/omarchy-4.6.1-x86.iso.sig"
   printf '%s\n' "$source_directory"
 }
 
@@ -271,7 +271,7 @@ if selected official "$@"; then
   rsync -a --exclude .git --exclude test-runs --exclude '*.iso' -- \
     "$repo_root/" "$payload_tree/repo-official/"
 fi
-cp -a -- "$fixture_dir/omarchy-test.iso" "$fixture_dir/omarchy-test.iso.sig" \
+cp -a -- "$fixture_dir/omarchy-test-x86_64-fast-rc.iso" "$fixture_dir/omarchy-test-x86_64-fast-rc.iso.sig" \
   "$fixture_dir/test-release.asc" "$fixture_dir/test-release.fingerprint" \
   "$fixture_dir/gnupg" "$payload_tree/fixture/"
 test_fingerprint="$(tr -d '[:space:]' <"$fixture_dir/test-release.fingerprint")"

@@ -35,14 +35,21 @@ mkdir -p "$work_dir/tree/boot/grub" "$work_dir/tree/arch/boot/x86_64" "$work_dir
 printf 'not-a-real-kernel\n' >"$work_dir/tree/arch/boot/x86_64/vmlinuz-linux-t2"
 printf 'not-a-real-initramfs\n' >"$work_dir/tree/arch/boot/x86_64/initramfs-linux-t2.img"
 dd if=/dev/zero of="$work_dir/tree/arch/x86_64/airootfs.sfs" bs=1M count=1 status=none
+printf 'fixture-root-image\n' >"$work_dir/tree/arch/x86_64/omarchy-root.sfs"
+(
+  cd "$work_dir/tree/arch/x86_64"
+  sha256sum omarchy-root.sfs >omarchy-root.sfs.sha256
+  sha512sum airootfs.sfs >airootfs.sha512
+)
 printf '%s\n' \
   "menuentry \"Omarchy test fixture\" --class arch --id 'archlinux' {" \
   '  linux /arch/boot/x86_64/vmlinuz-linux-t2 archisobasedir=arch img_dev=UUID=${archiso_img_dev_uuid} img_loop="${iso_path}" quiet' \
   '  initrd /arch/boot/x86_64/initramfs-linux-t2.img' \
   '}' >"$work_dir/tree/boot/grub/loopback.cfg"
 
+fixture_name="omarchy-test-x86_64-fast-rc.iso"
 xorriso -as mkisofs -quiet -R -J -V OMARCHY_JUMP_TEST \
-  -o "$output_dir/omarchy-test.iso" "$work_dir/tree"
+  -o "$output_dir/$fixture_name" "$work_dir/tree"
 
 if ! gpg --batch --homedir "$gnupg_home" --list-secret-keys test@omarchy-jump.invalid >/dev/null 2>&1; then
   gpg --batch --homedir "$gnupg_home" --pinentry-mode loopback --passphrase '' \
@@ -52,8 +59,8 @@ fi
 fingerprint="$(gpg --batch --homedir "$gnupg_home" --with-colons --list-secret-keys test@omarchy-jump.invalid | awk -F: '$1 == "fpr" { print $10; exit }')"
 gpg --batch --homedir "$gnupg_home" --armor --export "$fingerprint" >"$output_dir/test-release.asc"
 gpg --batch --homedir "$gnupg_home" --yes --pinentry-mode loopback --passphrase '' --local-user "$fingerprint" \
-  --output "$output_dir/omarchy-test.iso.sig" --detach-sign "$output_dir/omarchy-test.iso"
+  --output "$output_dir/omarchy-test-x86_64-fast-rc.iso.sig" --detach-sign "$output_dir/$fixture_name"
 printf '%s\n' "$fingerprint" >"$output_dir/test-release.fingerprint"
 
-printf 'fixture ISO: %s\n' "$output_dir/omarchy-test.iso"
+printf 'fixture ISO: %s\n' "$output_dir/$fixture_name"
 printf 'test fingerprint: %s\n' "$fingerprint"
