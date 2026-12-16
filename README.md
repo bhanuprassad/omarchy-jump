@@ -2,7 +2,16 @@
 
 `omarchy-jump` is a safety-focused launcher for the unchanged, official [Omarchy](https://omarchy.org/) ISO. It can stage a one-time GRUB boot from an existing Linux installation without a USB drive, or create verified USB media. It supports both newer streaming ISOs (including 4.6.1, which boot with `copytoram=n`) and legacy 4.0.0-style ISOs that copy the live root into RAM.
 
-This is not a port of Omarchy to Ubuntu, Fedora, or another distribution. It only gets the official installer started.
+> [!IMPORTANT]
+> **The default Omarchy 4.6.1 ISO needs a second eligible install disk for
+> no-USB GRUB boot.** The ISO streams from its original disk, so the installer
+> excludes that whole disk. A second partition on it will not work.
+>
+> With one internal disk, choose one of these options.
+> - Use [`--usb`](#low-ram-usb-fallback) to write the signed ISO to an empty
+>   removable USB drive and boot from it.
+> - Use `--iso` and `--signature` with a signed legacy 4.0.0-style ISO if
+>   you have enough RAM to copy the live root into memory.
 
 > [!CAUTION]
 > The Omarchy installer can permanently erase the drive you select. A full-disk install removes the current operating system, every file, and every partition on that drive. Make and test a backup first.
@@ -54,11 +63,13 @@ dependencies.
 
 ## Install and inspect
 
-Clone the repository, inspect the script and pinned key, then run the fast tests:
+Check out the [latest release tag](https://github.com/bhanuprassad/omarchy-jump/releases/latest)
+(`v0.3.0`). Inspect the launcher and pinned key before running the tests.
 
 ```bash
-git clone https://github.com/bhanuprassad/omarchy-jump.git
+git clone --branch v0.3.0 --depth 1 https://github.com/bhanuprassad/omarchy-jump.git
 cd omarchy-jump
+less omarchy-jump.sh keys/omarchy-release.asc
 ./test/all
 ```
 
@@ -82,10 +93,10 @@ Useful variants:
 # Verify and stage without setting next_entry or rebooting
 sudo ./omarchy-jump.sh --no-reboot
 
-# Use an official ISO and detached signature already downloaded
+# Single-disk GRUB option with a legacy copy-to-RAM ISO and enough RAM
 sudo ./omarchy-jump.sh \
-  --iso /path/to/omarchy-4.6.1-x86.iso \
-  --signature /path/to/omarchy-4.6.1-x86.iso.sig
+  --iso /path/to/omarchy-4.0.0.iso \
+  --signature /path/to/omarchy-4.0.0.iso.sig
 
 # Use another official signed release URL
 sudo ./omarchy-jump.sh --url https://iso.omarchy.org/omarchy-4.6.1-x86.iso
@@ -187,12 +198,13 @@ See [docs/DESIGN.md](docs/DESIGN.md) for trust boundaries, transaction ordering,
 
 The official project directs feature proposals to [Omarchy Suggestions](https://github.com/basecamp/omarchy/discussions/categories/suggestions). This community-maintained launcher was submitted there as [discussion #7850](https://github.com/basecamp/omarchy/discussions/7850), requesting—if maintainers want it—a small user-driven guide link under Omarchy's existing “Omarchy on…” page. The launcher does not belong in `basecamp/omarchy/install/`, which contains target-side installation steps; ISO orchestration lives in [`omacom-io/omarchy-iso`](https://github.com/omacom-io/omarchy-iso).
 
-No upstream acceptance is claimed. The immutable
-[`v0.2.0`](https://github.com/bhanuprassad/omarchy-jump/releases/tag/v0.2.0)
-release is the version proposed to maintainers. See
-[docs/UPSTREAM.md](docs/UPSTREAM.md) for the verified contribution route,
-completed release checklist, test-composition limitation, and discussion
-record.
+[`v0.3.0`](https://github.com/bhanuprassad/omarchy-jump/releases/tag/v0.3.0)
+matches the current code and supports the 4.6.1 streaming ISO.
+The upstream proposal referenced
+[`v0.2.0`](https://github.com/bhanuprassad/omarchy-jump/releases/tag/v0.2.0),
+which supports only 4.0.0-style copy-to-RAM ISOs. Do not use it with 4.6.1+.
+The proposal does not imply upstream acceptance. See the
+[changelog](CHANGELOG.md) and [proposal record](docs/UPSTREAM.md).
 
 ## License
 

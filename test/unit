@@ -746,10 +746,10 @@ test_grub_transaction_and_rollback() {
       repo="$(dirname -- "$1")"
       tools="$2"
       mount -t tmpfs tmpfs /boot
-      mkdir -p /boot/grub
-      chmod 0755 /boot/grub
-      mount -t tmpfs tmpfs /etc/grub.d
-      chmod 0755 /etc/grub.d
+      # Keep the mock generator on a separate private filesystem without
+      # requiring the host to have /etc/grub.d or hiding /etc/alternatives.
+      mkdir -m 0755 /boot/grub /boot/grub.d
+      mount -t tmpfs -o mode=0755 tmpfs /boot/grub.d
       : >/boot/grub/grubenv
       chmod 0600 /boot/grub/grubenv
       : >/boot/grub/grub.cfg
@@ -759,7 +759,7 @@ test_grub_transaction_and_rollback() {
       trap - EXIT HUP INT TERM
       STATE_DIR="$work/state"
       IMAGE_DIR="$STATE_DIR/images"
-      GRUB_SCRIPT=/etc/grub.d/40_omarchy
+      GRUB_SCRIPT=/boot/grub.d/40_omarchy
       export TEST_GRUB_SCRIPT="$GRUB_SCRIPT"
       GRUB_CONFIG=/boot/grub/grub.cfg
       GRUB_ENV=/boot/grub/grubenv
@@ -784,7 +784,7 @@ test_grub_transaction_and_rollback() {
       revalidate_boot_targets() { :; }
 
       install_grub_entry
-      test -x /etc/grub.d/40_omarchy
+      test -x "$GRUB_SCRIPT"
       test -f "$STATE_DIR/manifest"
       grep -Fq -- "--id '\''omarchy-jump'\''" /boot/grub/grub.cfg
       ! test -e "$STATE_DIR"/previous-manifest.*
@@ -793,7 +793,7 @@ test_grub_transaction_and_rollback() {
       test "$(grep -cF "menuentry '\''Omarchy installer (one time)'\'' --id '\''omarchy-jump'\''" /boot/grub/grub.cfg)" = 1
       ! test -e "$STATE_DIR"/previous-manifest.*
 
-      before_script="$(sha256sum /etc/grub.d/40_omarchy)"
+      before_script="$(sha256sum "$GRUB_SCRIPT")"
       before_config="$(sha256sum /boot/grub/grub.cfg)"
       before_manifest="$(sha256sum "$STATE_DIR/manifest")"
       set +e
@@ -801,25 +801,25 @@ test_grub_transaction_and_rollback() {
       status=$?
       set -e
       test "$status" -ne 0
-      test "$(sha256sum /etc/grub.d/40_omarchy)" = "$before_script"
+      test "$(sha256sum "$GRUB_SCRIPT")" = "$before_script"
       test "$(sha256sum /boot/grub/grub.cfg)" = "$before_config"
       test "$(sha256sum "$STATE_DIR/manifest")" = "$before_manifest"
       ! test -e "$STATE_DIR"/previous-manifest.*
 
       rollback
-      test ! -e /etc/grub.d/40_omarchy
+      test ! -e "$GRUB_SCRIPT"
       test ! -e "$STATE_DIR/manifest"
       ! grep -Fq -- "--id '\''omarchy-jump'\''" /boot/grub/grub.cfg
 
       install_grub_entry
-      rm -f /etc/grub.d/40_omarchy
+      rm -f "$GRUB_SCRIPT"
       rollback
-      test ! -e /etc/grub.d/40_omarchy
+      test ! -e "$GRUB_SCRIPT"
       test ! -e "$STATE_DIR/manifest"
       ! grep -Fq -- "--id '\''omarchy-jump'\''" /boot/grub/grub.cfg
 
       install_grub_entry
-      rm -f /etc/grub.d/40_omarchy "$STATE_DIR/manifest"
+      rm -f "$GRUB_SCRIPT" "$STATE_DIR/manifest"
       set +e
       ( rollback ) >/dev/null 2>&1
       status=$?
@@ -831,30 +831,30 @@ test_grub_transaction_and_rollback() {
       status=$?
       set -e
       test "$status" -ne 0
-      test ! -e /etc/grub.d/40_omarchy
+      test ! -e "$GRUB_SCRIPT"
       grep -Fq -- "--id '\''omarchy-jump'\''" /boot/grub/grub.cfg
 
       "$GRUB_MKCONFIG" -o /boot/grub/grub.cfg
       install_grub_entry
-      rm -f /etc/grub.d/40_omarchy
+      rm -f "$GRUB_SCRIPT"
       test -f "$STATE_DIR/manifest"
       install_grub_entry
-      test -x /etc/grub.d/40_omarchy
+      test -x "$GRUB_SCRIPT"
       test -f "$STATE_DIR/manifest"
       ! test -e "$STATE_DIR"/previous-manifest.*
       grep -Fq -- "--id '\''omarchy-jump'\''" /boot/grub/grub.cfg
 
-      rm -f /etc/grub.d/40_omarchy
-      printf "#!/bin/sh\necho unrelated\n" >/etc/grub.d/40_omarchy
-      chmod 0755 /etc/grub.d/40_omarchy
+      rm -f "$GRUB_SCRIPT"
+      printf "#!/bin/sh\necho unrelated\n" >"$GRUB_SCRIPT"
+      chmod 0755 "$GRUB_SCRIPT"
       set +e
       ( install_grub_entry ) >/dev/null 2>&1
       status=$?
       set -e
       test "$status" -ne 0
-      grep -Fq "echo unrelated" /etc/grub.d/40_omarchy
+      grep -Fq "echo unrelated" "$GRUB_SCRIPT"
 
-      rm -f /etc/grub.d/40_omarchy
+      rm -f "$GRUB_SCRIPT"
       arm_oneshot
       "$GRUB_EDITENV" "$GRUB_ENV" set next_entry=omarchy-jump
       rollback

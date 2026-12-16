@@ -12,7 +12,7 @@ export LC_ALL=C
 umask 022
 
 readonly PROGRAM="${0##*/}"
-readonly PROGRAM_VERSION="0.2.0"
+readonly PROGRAM_VERSION="0.3.0"
 readonly ENTRY_ID="omarchy-jump"
 readonly MENU_TITLE="Omarchy installer (one time)"
 readonly DEFAULT_ISO_URL="https://iso.omarchy.org/omarchy-4.6.1-x86.iso"

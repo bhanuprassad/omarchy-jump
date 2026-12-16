@@ -29,8 +29,8 @@ rollback removed the managed state.
 | Row | Exact stock guest layout | Firmware | Expected and observed result |
 |---|---|---|---|
 | Ubuntu | Ubuntu 26.04 LTS; ext4 `/`, separate ext4 `/boot`, FAT ESP; GRUB 2.14 | `SecureBoot=0`, `SetupMode=1` | Stage transaction PASS; signed synthetic one-shot boot PASS |
-| Debian | Debian 13 (trixie); ext4 `/`, FAT ESP; GRUB 2.12 | `SecureBoot=0`, `SetupMode=1` | Stage transaction PASS |
-| AlmaLinux | AlmaLinux 10.2 ext4 cloud image; separate ext4 `/boot`, FAT ESP | `SecureBoot=0`, `SetupMode=1` | Stage transaction PASS |
+| Debian | Debian 13 (trixie); ext4 `/`, FAT ESP; GRUB 2.12 | `SecureBoot=0`, `SetupMode=1` | Fixture staging PASS on 4.0.0-era v0.2.0 code only. No live ISO boot. Rerun pending for v0.3.0. |
+| AlmaLinux | AlmaLinux 10.2 ext4 cloud image; separate ext4 `/boot`, FAT ESP | `SecureBoot=0`, `SetupMode=1` | Fixture staging PASS on 4.0.0-era v0.2.0 code only. No live ISO boot. Rerun pending for v0.3.0. |
 | Fedora | Fedora 44 Cloud; Btrfs `/` and `/boot`, FAT ESP | `SecureBoot=0`, `SetupMode=1` | Expected safe rejection: `grubenv` is on Btrfs |
 | Rocky | Rocky Linux 10.2 generic cloud; XFS `/` and `/boot`, FAT ESP | `SecureBoot=0`, `SetupMode=1` | Expected safe rejection: `grubenv` is on XFS |
 | Secure Boot | Ubuntu 26.04 LTS with Microsoft-enrolled OVMF variables | `SecureBoot=1`, `SetupMode=0` | Both GRUB and USB modes rejected before launcher state, GRUB, `grubenv`, or ESP changes |
@@ -51,8 +51,8 @@ has a continuous launcher-to-install run or physical machine validation.
 
 The support limits remain unchanged.
 
-- Ubuntu 26.04, Debian 13, and AlmaLinux 10.2 are verified only for the exact
-  layouts above.
+- The 4.6.1 launcher evidence covers only the Ubuntu 26.04.1 layout above.
+  Debian 13 and AlmaLinux 10.2 need fresh runs before any v0.3.0 support claim.
 - Fedora and Rocky default cloud layouts are verified rejections, not
   supported no-USB layouts.
 - Arch, openSUSE, Pop!_OS, encrypted/LVM/RAID variants, and other releases have

@@ -32,7 +32,7 @@ acceptance work belongs with `omacom-io/omarchy-iso`; do not place host-side
 boot orchestration under `basecamp/omarchy/install/` without explicit
 direction.
 
-## Release gates before posting
+## Release gates for the v0.2.0 proposal
 
 - [x] `./test/all` passes from a clean commit.
 - [x] The complete `./test/qemu/matrix` passes, including positive,
@@ -64,7 +64,14 @@ tests are compositional rather than one continuous VM run. Release `v0.2.0`
 is the immutable proposal target. Completing the checklist does not imply
 upstream review, acceptance, support, or endorsement.
 
-## Current 4.6.1 compatibility update
+## Current release and Omarchy 4.6.1 compatibility
+
+[`v0.3.0`](https://github.com/bhanuprassad/omarchy-jump/releases/tag/v0.3.0)
+matches the current launcher code. The upstream proposal in discussion
+[#7850](https://github.com/basecamp/omarchy/discussions/7850) referenced
+[`v0.2.0`](https://github.com/bhanuprassad/omarchy-jump/releases/tag/v0.2.0).
+That version supports only 4.0.0-style copy-to-RAM ISOs. Do not use it
+with Omarchy 4.6.1 or later.
 
 The compatibility work for the stable `omarchy-4.6.1-x86.iso` release is
 validated against upstream `omacom-io/omarchy-iso` commit
